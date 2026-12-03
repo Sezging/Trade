@@ -1,0 +1,724 @@
+from datetime import datetime
+import json
+from pathlib import Path
+from zoneinfo import ZoneInfo
+import pandas as pd
+import streamlit as st
+import yfinance as yf
+
+IST_TZ = ZoneInfo("Europe/Istanbul")
+BASE_DIR = Path(__file__).resolve().parent
+REPORT_DIR = BASE_DIR / "raporlar"
+REPORT_DIR.mkdir(exist_ok=True)
+PORTFOLIO_FILE = REPORT_DIR / "portfoy_test.json"
+
+INSTRUMENT_LABELS: dict[str, str] = {
+    "GC=F": "Altın",
+    "SI=F": "Gümüş",
+    "CL=F": "Ham Petrol (WTI)",
+    "BZ=F": "Brent Petrol",
+    "NG=F": "Doğal Gaz",
+    "HG=F": "Bakır",
+    "PL=F": "Platin",
+    "PA=F": "Paladyum",
+    "ZC=F": "Mısır",
+    "ZW=F": "Buğday",
+    "^GSPC": "S&P 500",
+    "^GDAXI": "DAX (Almanya)",
+    "^FTSE": "FTSE 100 (İngiltere)",
+    "^FCHI": "CAC 40 (Fransa)",
+    "^N225": "Nikkei 225 (Japonya)",
+    "^HSI": "Hang Seng (Hong Kong)",
+    "^KS11": "KOSPI (Güney Kore)",
+    "^BSESN": "Sensex (Hindistan)",
+    "^GSPTSE": "S&P/TSX (Kanada)",
+    "XU100.IS": "BIST 100",
+    "BTC-USD": "Bitcoin",
+    "ETH-USD": "Ethereum",
+    "USDT-USD": "Tether",
+    "BNB-USD": "BNB",
+    "USDC-USD": "USD Coin",
+    "XRP-USD": "XRP",
+    "SOL-USD": "Solana",
+    "TRX-USD": "TRON",
+    "ZEC-USD": "Zcash",
+    "DOGE-USD": "Dogecoin",
+    "XMR-USD": "Monero",
+    "LINK-USD": "Chainlink",
+    "ADA-USD": "Cardano",
+    "XLM-USD": "Stellar",
+    "BCH-USD": "Bitcoin Cash",
+    "NEAR-USD": "NEAR Protocol",
+    "LTC-USD": "Litecoin",
+    "AVAX-USD": "Avalanche",
+    "TON-USD": "Toncoin",
+    "PAXG-USD": "PAX Gold (Altın Token)",
+    "HBAR-USD": "Hedera",
+    "SHIB-USD": "Shiba Inu",
+    "CRO-USD": "Cronos",
+}
+
+GROUP_PALETTE_DARK: dict[str, tuple[str, str]] = {
+    "Kripto": ("rgba(245, 158, 11, 0.16)", "#fbbf24"),
+    "ABD Hisseleri": ("rgba(59, 130, 246, 0.16)", "#60a5fa"),
+    "BIST 30": ("rgba(244, 63, 94, 0.16)", "#fb7185"),
+    "Emtia": ("rgba(16, 185, 129, 0.16)", "#34d399"),
+    "Endeksler": ("rgba(168, 85, 247, 0.16)", "#c084fc"),
+}
+
+GROUP_PALETTE_LIGHT: dict[str, tuple[str, str]] = {
+    "Kripto": ("#fef3c7", "#92400e"),
+    "ABD Hisseleri": ("#dbeafe", "#1e40af"),
+    "BIST 30": ("#ffe4e6", "#9f1239"),
+    "Emtia": ("#d1fae5", "#065f46"),
+    "Endeksler": ("#f3e8ff", "#6b21a8"),
+}
+
+
+def format_instrument_name(sym: str) -> str:
+    s = str(sym or "").strip()
+    if s in INSTRUMENT_LABELS:
+        return INSTRUMENT_LABELS[s]
+    if s.endswith("-USD"):
+        return s.replace("-USD", "")
+    if s.endswith(".IS"):
+        return s.replace(".IS", "")
+    return s
+
+
+def detect_currency(sym: str, grp: str = "") -> str:
+    s = str(sym or "").upper()
+    if s.endswith(".IS") or "BIST" in str(grp).upper():
+        return "TRY"
+    if str(grp) == "Endeksler" or s.startswith("^"):
+        return "PUAN"
+    return "USD"
+
+
+def load_portfolio() -> list[dict]:
+    if not PORTFOLIO_FILE.exists():
+        return []
+    try:
+        data = json.loads(PORTFOLIO_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, list):
+            return []
+        for item in data:
+            if not item.get("Para Birimi"):
+                item["Para Birimi"] = detect_currency(
+                    item.get("Sembol", ""),
+                    item.get("Grup", ""),
+                )
+            if not item.get("Enstrüman"):
+                item["Enstrüman"] = format_instrument_name(item.get("Sembol", ""))
+        return data
+    except Exception:
+        return []
+
+
+def save_portfolio(positions: list[dict]) -> None:
+    PORTFOLIO_FILE.write_text(
+        json.dumps(positions, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def get_available_screener_files() -> list[Path]:
+    return sorted(REPORT_DIR.glob("screener_*.csv"), reverse=True)
+
+
+def calc_unrealized_pnl(pos: dict, current_price: float | None) -> float | None:
+    if current_price is None:
+        return None
+    qty = float(pos.get("Miktar", 0.0))
+    entry = float(pos.get("Giriş Fiyatı", 0.0))
+    side = pos.get("Yön", "AL")
+    if side == "AL":
+        return (current_price - entry) * qty
+    return (entry - current_price) * qty
+
+
+@st.cache_data(ttl=180)
+def fetch_live_ohlc_for_symbols(symbols_tuple: tuple[str, ...]) -> dict[str, pd.DataFrame]:
+    """Açık pozisyon sembolleri için son 15 günlük OHLC (fitil) verilerini çeker."""
+    result: dict[str, pd.DataFrame] = {}
+    symbols = list(dict.fromkeys(symbols_tuple))
+    if not symbols:
+        return result
+
+    try:
+        raw = yf.download(
+            tickers=symbols,
+            period="15d",
+            interval="1d",
+            group_by="ticker",
+            auto_adjust=False,
+            threads=True,
+            progress=False,
+        )
+    except Exception:
+        return result
+
+    if raw is None or raw.empty:
+        return result
+
+    if len(symbols) == 1:
+        sym = symbols[0]
+        df_s = raw.dropna(subset=["High", "Low", "Close"]).copy()
+        if not df_s.empty:
+            df_s.index = pd.to_datetime(df_s.index).tz_localize(None)
+            result[sym] = df_s
+        return result
+
+    for sym in symbols:
+        try:
+            if sym in raw.columns.get_level_values(0):
+                df_s = raw[sym].dropna(subset=["High", "Low", "Close"]).copy()
+                if not df_s.empty:
+                    df_s.index = pd.to_datetime(df_s.index).tz_localize(None)
+                    result[sym] = df_s
+        except Exception:
+            continue
+
+    return result
+
+
+def evaluate_and_autoclose_positions(
+    positions: list[dict],
+    ohlc_map: dict[str, pd.DataFrame],
+    csv_price_map: dict[str, float],
+) -> tuple[list[dict], list[str], dict[str, float]]:
+    """
+    Açık pozisyonları günlük High/Low fitillerine göre denetler;
+    TP veya SL seviyesine temas varsa otomatik kapatır ve güncel son fiyatları döner.
+    """
+    live_price_map = dict(csv_price_map)
+    for sym, df_s in ohlc_map.items():
+        if not df_s.empty:
+            live_price_map[sym] = float(df_s["Close"].iloc[-1])
+
+    closed_events: list[str] = []
+    changed = False
+    now_str = datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M")
+
+    for pos in positions:
+        if pos.get("Durum") != "AÇIK":
+            continue
+
+        sym = str(pos.get("Sembol", ""))
+        side = str(pos.get("Yön", "AL")).upper()
+        tp = float(pos.get("TP", 0.0))
+        sl = float(pos.get("SL", 0.0))
+        ccy = pos.get("Para Birimi") or detect_currency(sym, pos.get("Grup", ""))
+        label = pos.get("Enstrüman") or format_instrument_name(sym)
+
+        open_ts_raw = str(pos.get("Açılış Zamanı", ""))[:10]
+        try:
+            open_date = pd.to_datetime(open_ts_raw).normalize()
+        except Exception:
+            open_date = None
+
+        df_s = ohlc_map.get(sym)
+        bars_to_check = pd.DataFrame()
+        if df_s is not None and not df_s.empty:
+            if open_date is not None:
+                bars_to_check = df_s[df_s.index.normalize() >= open_date]
+            if bars_to_check.empty:
+                bars_to_check = df_s.tail(1)
+
+        hit_reason: str | None = None
+        exit_px: float | None = None
+
+        if not bars_to_check.empty:
+            for _, bar in bars_to_check.iterrows():
+                b_high = float(bar["High"])
+                b_low = float(bar["Low"])
+
+                if side == "AL":
+                    hit_sl = (sl > 0) and (b_low <= sl)
+                    hit_tp = (tp > 0) and (b_high >= tp)
+                    if hit_sl:
+                        hit_reason = "OTO-SL"
+                        exit_px = sl
+                        break
+                    if hit_tp:
+                        hit_reason = "OTO-TP"
+                        exit_px = tp
+                        break
+                else:
+                    hit_sl = (sl > 0) and (b_high >= sl)
+                    hit_tp = (tp > 0) and (b_low <= tp)
+                    if hit_sl:
+                        hit_reason = "OTO-SL"
+                        exit_px = sl
+                        break
+                    if hit_tp:
+                        hit_reason = "OTO-TP"
+                        exit_px = tp
+                        break
+
+        # Yedek kontrol: OHLC gelmediyse CSV'deki Son fiyata bak
+        if hit_reason is None and sym in live_price_map:
+            last_px = float(live_price_map[sym])
+            if side == "AL":
+                if sl > 0 and last_px <= sl:
+                    hit_reason, exit_px = "OTO-SL", sl
+                elif tp > 0 and last_px >= tp:
+                    hit_reason, exit_px = "OTO-TP", tp
+            else:
+                if sl > 0 and last_px >= sl:
+                    hit_reason, exit_px = "OTO-SL", sl
+                elif tp > 0 and last_px <= tp:
+                    hit_reason, exit_px = "OTO-TP", tp
+
+        if hit_reason is not None and exit_px is not None:
+            realized = calc_unrealized_pnl(pos, exit_px) or 0.0
+            pos["Durum"] = "KAPALI"
+            pos["Kapanış Tipi"] = hit_reason
+            pos["Çıkış Zamanı"] = now_str
+            pos["Çıkış Fiyatı"] = round(float(exit_px), 6)
+            pos["Gerçekleşen K/Z"] = round(float(realized), 6)
+            changed = True
+            closed_events.append(
+                f"{label} ({sym} - {side}) [{hit_reason}] @ {exit_px:.4f} -> K/Z: {realized:+.4f} {ccy}"
+            )
+
+    if changed:
+        save_portfolio(positions)
+
+    return positions, closed_events, live_price_map
+
+
+def apply_theme_css(dark_mode: bool) -> None:
+    if dark_mode:
+        bg_app = "#0b1120"
+        bg_card = "#111827"
+        bg_sidebar = "#0f172a"
+        text_main = "#f1f5f9"
+        text_muted = "#94a3b8"
+        border_col = "rgba(148, 163, 184, 0.18)"
+    else:
+        bg_app = "#f8fafc"
+        bg_card = "#ffffff"
+        bg_sidebar = "#f1f5f9"
+        text_main = "#0f172a"
+        text_muted = "#475569"
+        border_col = "rgba(15, 23, 42, 0.12)"
+
+    st.markdown(
+        f"""
+        <style>
+            .stApp {{
+                background-color: {bg_app};
+                color: {text_main};
+            }}
+            [data-testid="stSidebar"] {{
+                background-color: {bg_sidebar};
+                border-right: 1px solid {border_col};
+            }}
+            [data-testid="stMetric"] {{
+                background-color: {bg_card};
+                border: 1px solid {border_col};
+                border-radius: 12px;
+                padding: 14px 16px;
+                box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
+            }}
+            [data-testid="stMetricLabel"] {{
+                color: {text_muted};
+            }}
+            .section-banner {{
+                background: {bg_card};
+                border: 1px solid {border_col};
+                border-left: 5px solid #38bdf8;
+                border-radius: 10px;
+                padding: 10px 16px;
+                margin: 14px 0 10px 0;
+                font-weight: 600;
+            }}
+            .legend-pill {{
+                display: inline-block;
+                padding: 4px 10px;
+                border-radius: 999px;
+                font-size: 12px;
+                font-weight: 600;
+                margin-right: 6px;
+                margin-bottom: 6px;
+                border: 1px solid {border_col};
+            }}
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def style_candidate_table(df_in: pd.DataFrame, dark_mode: bool):
+    palette = GROUP_PALETTE_DARK if dark_mode else GROUP_PALETTE_LIGHT
+    default_bg = "rgba(148, 163, 184, 0.10)" if dark_mode else "#f1f5f9"
+    default_fg = "#e2e8f0" if dark_mode else "#1e293b"
+    rr_fg = "#86efac" if dark_mode else "#166534"
+
+    def _row_style(row: pd.Series) -> list[str]:
+        grp = str(row.get("Grup", ""))
+        bg, fg = palette.get(grp, (default_bg, default_fg))
+        styles = []
+        for col in row.index:
+            if col == "Grup":
+                styles.append(f"background-color: {bg}; color: {fg}; font-weight: 700;")
+            elif col == "Enstrüman":
+                styles.append(f"background-color: {bg}; font-weight: 600;")
+            elif col == "R/R":
+                styles.append(f"background-color: {bg}; color: {rr_fg}; font-weight: 700;")
+            else:
+                styles.append(f"background-color: {bg};")
+        return styles
+
+    fmt_map = {}
+    for c in ["Açılış", "Son", "Giriş", "TP", "SL"]:
+        if c in df_in.columns:
+            fmt_map[c] = "{:.4f}"
+    if "R/R" in df_in.columns:
+        fmt_map["R/R"] = "{:.2f}"
+
+    return df_in.style.apply(_row_style, axis=1).format(fmt_map, na_rep="-")
+
+
+def render_group_legend(groups: list[str], dark_mode: bool) -> None:
+    palette = GROUP_PALETTE_DARK if dark_mode else GROUP_PALETTE_LIGHT
+    default_bg = "rgba(148, 163, 184, 0.12)" if dark_mode else "#f1f5f9"
+    default_fg = "#e2e8f0" if dark_mode else "#1e293b"
+
+    pills = []
+    for g in groups:
+        bg, fg = palette.get(g, (default_bg, default_fg))
+        pills.append(
+            f'<span class="legend-pill" style="background:{bg}; color:{fg};">{g}</span>'
+        )
+    if pills:
+        st.markdown("".join(pills), unsafe_allow_html=True)
+
+
+def render_currency_portfolio_tab(
+    ccy: str,
+    positions: list[dict],
+    price_map: dict[str, float],
+    ohlc_map: dict[str, pd.DataFrame],
+) -> None:
+    ccy_pos = []
+    for p in positions:
+        p_ccy = p.get("Para Birimi") or detect_currency(p.get("Sembol", ""), p.get("Grup", ""))
+        if p_ccy == ccy:
+            ccy_pos.append(p)
+
+    open_pos = [p for p in ccy_pos if p.get("Durum") == "AÇIK"]
+    closed_pos = [p for p in ccy_pos if p.get("Durum") == "KAPALI"]
+
+    realized_total = sum(float(p.get("Gerçekleşen K/Z", 0.0)) for p in closed_pos)
+    unrealized_values = []
+    for p in open_pos:
+        val = calc_unrealized_pnl(p, price_map.get(p.get("Sembol")))
+        if val is not None:
+            unrealized_values.append(val)
+    unrealized_total = sum(unrealized_values) if unrealized_values else 0.0
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric(f"{ccy} Açık Pozisyon", len(open_pos))
+    m2.metric(f"{ccy} Kapalı İşlem", len(closed_pos))
+    m3.metric(f"{ccy} Tahmini Açık K/Z", f"{unrealized_total:+.4f} {ccy}")
+    m4.metric(f"{ccy} Gerçekleşen K/Z", f"{realized_total:+.4f} {ccy}")
+
+    st.markdown(f"#### {ccy} Açık Pozisyonlar")
+    if not open_pos:
+        st.info(f"{ccy} portföyünde açık pozisyon bulunmuyor.")
+    else:
+        open_rows = []
+        for p in open_pos:
+            sym = p["Sembol"]
+            cur_p = price_map.get(sym)
+            u_pnl = calc_unrealized_pnl(p, cur_p)
+            df_s = ohlc_map.get(sym)
+            day_high = float(df_s["High"].iloc[-1]) if (df_s is not None and not df_s.empty) else None
+            day_low = float(df_s["Low"].iloc[-1]) if (df_s is not None and not df_s.empty) else None
+
+            open_rows.append({
+                "ID": p["ID"],
+                "Enstrüman": p.get("Enstrüman") or format_instrument_name(sym),
+                "Sembol": sym,
+                "Grup": p.get("Grup", ""),
+                "Yön": p["Yön"],
+                "Miktar": p["Miktar"],
+                "Giriş": p["Giriş Fiyatı"],
+                "Gün İçi Yüksek": round(day_high, 4) if day_high is not None else None,
+                "Gün İçi Düşük": round(day_low, 4) if day_low is not None else None,
+                "Son Fiyat": cur_p,
+                "TP": p["TP"],
+                "SL": p["SL"],
+                f"Tahmini K/Z ({ccy})": round(u_pnl, 4) if u_pnl is not None else None,
+                "Not": p.get("Not", ""),
+            })
+        st.dataframe(pd.DataFrame(open_rows), width="stretch", hide_index=True)
+
+        close_id = st.selectbox(
+            f"Manuel Kapatılacak {ccy} Açık Pozisyon",
+            options=[p["ID"] for p in open_pos],
+            key=f"close_sel_{ccy}",
+        )
+        target_pos = next(p for p in open_pos if p["ID"] == close_id)
+        suggested_exit = float(price_map.get(target_pos["Sembol"], target_pos["Giriş Fiyatı"]))
+        exit_price = st.number_input(
+            f"{ccy} Manuel Çıkış Fiyatı",
+            min_value=0.000001,
+            value=suggested_exit,
+            format="%.6f",
+            key=f"exit_price_{ccy}",
+        )
+        btn_label = f"{close_id} Pozisyonunu Manuel Kapat ({ccy})"
+        if st.button(btn_label, width="stretch", key=f"btn_close_{ccy}"):
+            realized = calc_unrealized_pnl(target_pos, exit_price) or 0.0
+            for p in positions:
+                if p["ID"] == close_id:
+                    p["Durum"] = "KAPALI"
+                    p["Kapanış Tipi"] = "MANUEL"
+                    p["Çıkış Zamanı"] = datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M")
+                    p["Çıkış Fiyatı"] = float(exit_price)
+                    p["Gerçekleşen K/Z"] = round(realized, 6)
+                    break
+            save_portfolio(positions)
+            msg = f"{close_id} manuel kapatıldı. Gerçekleşen K/Z: {realized:+.4f} {ccy}"
+            st.success(msg)
+            st.rerun()
+
+    st.markdown(f"#### {ccy} Tüm Portföy Kayıtları")
+    if ccy_pos:
+        st.dataframe(pd.DataFrame(ccy_pos), width="stretch", hide_index=True)
+    else:
+        st.caption(f"{ccy} için henüz kayıt bulunmuyor.")
+
+
+def prepare_screener_df(df_raw: pd.DataFrame) -> pd.DataFrame:
+    df = df_raw.copy()
+    has_sym = "Sembol" in df.columns
+    has_ccy = "Para Birimi" in df.columns
+    has_inst = "Enstrüman" in df.columns
+
+    if has_sym and not has_ccy:
+        grp_list = df["Grup"].tolist() if "Grup" in df.columns else [""] * len(df)
+        df["Para Birimi"] = [
+            detect_currency(s, g) for s, g in zip(df["Sembol"], grp_list)
+        ]
+
+    if has_sym and not has_inst:
+        df["Enstrüman"] = df["Sembol"].map(format_instrument_name)
+
+    return df
+
+
+def main() -> None:
+    st.set_page_config(page_title="Pozisyon Açılabilir & Portföy Paneli", layout="wide")
+
+    dark_mode = st.sidebar.toggle("Koyu Mod (Dark Mode)", value=True)
+    apply_theme_css(dark_mode)
+
+    auto_close_enabled = st.sidebar.toggle("Otomatik TP/SL Fitil Kapatma", value=True)
+    if st.sidebar.button("TP/SL Fitil Kontrolünü Şimdi Yenile", width="stretch"):
+        fetch_live_ohlc_for_symbols.clear()
+        st.rerun()
+
+    st.title("Pozisyon Açılabilir Sinyaller & Yerel Portföy Paneli")
+    now_str = datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M TSİ")
+    st.caption(f"Yerel kayıt: {PORTFOLIO_FILE} | Saat: {now_str}")
+
+    files = get_available_screener_files()
+    if not files:
+        st.warning("`raporlar/` klasöründe `screener_*.csv` bulunamadı. Önce günlük tarama raporu üretin.")
+        return
+
+    selected_file = st.sidebar.selectbox("Kaynak Screener Raporu", options=[f.name for f in files])
+    df_screen = prepare_screener_df(pd.read_csv(REPORT_DIR / selected_file))
+
+    csv_price_map: dict[str, float] = {}
+    if not df_screen.empty and "Sembol" in df_screen.columns and "Son" in df_screen.columns:
+        csv_price_map = dict(zip(df_screen["Sembol"], pd.to_numeric(df_screen["Son"], errors="coerce")))
+
+    # --- AÇIK POZİSYONLAR İÇİN CANLI FİTİL (HIGH/LOW) KONTROLÜ VE OTOMATİK KAPATMA ---
+    positions = load_portfolio()
+    open_syms = tuple(sorted({p["Sembol"] for p in positions if p.get("Durum") == "AÇIK" and p.get("Sembol")}))
+    ohlc_map = fetch_live_ohlc_for_symbols(open_syms) if open_syms else {}
+
+    if auto_close_enabled and any(p.get("Durum") == "AÇIK" for p in positions):
+        positions, closed_events, price_map = evaluate_and_autoclose_positions(
+            positions=positions,
+            ohlc_map=ohlc_map,
+            csv_price_map=csv_price_map,
+        )
+        if closed_events:
+            st.warning("Fitil (High/Low) teması nedeniyle otomatik kapatılan pozisyonlar:")
+            for ev in closed_events:
+                st.write(f"• {ev}")
+    else:
+        price_map = dict(csv_price_map)
+        for sym, df_s in ohlc_map.items():
+            if not df_s.empty:
+                price_map[sym] = float(df_s["Close"].iloc[-1])
+
+    min_rr = st.sidebar.slider("Minimum R/R (Aday Filtresi)", 0.0, 5.0, 1.70, 0.05)
+
+    # --- 1. POZİSYON AÇILABİLİR ---
+    st.markdown('<div class="section-banner">1. Pozisyon Açılabilir</div>', unsafe_allow_html=True)
+
+    available_groups = (
+        sorted(df_screen["Grup"].dropna().unique().tolist())
+        if "Grup" in df_screen.columns
+        else []
+    )
+    available_ccys = (
+        sorted(df_screen["Para Birimi"].dropna().unique().tolist())
+        if "Para Birimi" in df_screen.columns
+        else []
+    )
+
+    flt1, flt2 = st.columns(2)
+    selected_cand_groups = flt1.multiselect(
+        "Grup Filtresi",
+        options=available_groups,
+        default=available_groups,
+        key="cand_group_filter",
+    )
+    selected_cand_ccys = flt2.multiselect(
+        "Para Birimi Filtresi",
+        options=available_ccys,
+        default=available_ccys,
+        key="cand_ccy_filter",
+    )
+
+    render_group_legend(selected_cand_groups or available_groups, dark_mode)
+
+    cand_base = df_screen.copy()
+    if "R/R" in cand_base.columns:
+        cand_base = cand_base[pd.to_numeric(cand_base["R/R"], errors="coerce") >= min_rr]
+    if "Grup" in cand_base.columns:
+        cand_base = cand_base[cand_base["Grup"].isin(selected_cand_groups)]
+    if "Para Birimi" in cand_base.columns:
+        cand_base = cand_base[cand_base["Para Birimi"].isin(selected_cand_ccys)]
+
+    wanted_cols = [
+        "Grup", "Enstrüman", "Sembol", "Para Birimi", "Tarih",
+        "Açılış", "Son", "Giriş", "TP", "SL", "R/R", "Kalite",
+    ]
+    candidate_cols = [c for c in wanted_cols if c in cand_base.columns]
+
+    if "Hareket" in cand_base.columns:
+        long_df = cand_base[cand_base["Hareket"] == "AL"].sort_values(
+            by=["Grup", "R/R"],
+            ascending=[True, False],
+        )
+        short_df = cand_base[cand_base["Hareket"] == "SAT"].sort_values(
+            by=["Grup", "R/R"],
+            ascending=[True, False],
+        )
+    else:
+        long_df = pd.DataFrame()
+        short_df = pd.DataFrame()
+
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Pozisyon Açılabilir Long (AL)", len(long_df))
+    k2.metric("Pozisyon Açılabilir Short (SAT)", len(short_df))
+    k3.metric("Aktif R/R Eşiği", f"≥ {min_rr:.2f}")
+
+    st.markdown(f"#### Long Adayları (`AL`) — {len(long_df)} Enstrüman")
+    if long_df.empty:
+        st.info("Seçili filtre ve R/R kriterine uygun Long (`AL`) adayı bulunmuyor.")
+    else:
+        styled_long = style_candidate_table(long_df[candidate_cols], dark_mode)
+        st.dataframe(styled_long, width="stretch", hide_index=True)
+
+    st.markdown(f"#### Short Adayları (`SAT`) — {len(short_df)} Enstrüman")
+    if short_df.empty:
+        st.info("Seçili filtre ve R/R kriterine uygun Short (`SAT`) adayı bulunmuyor.")
+    else:
+        styled_short = style_candidate_table(short_df[candidate_cols], dark_mode)
+        st.dataframe(styled_short, width="stretch", hide_index=True)
+
+    # --- 2. SEÇİLİ ADAYDAN POZİSYON AÇMA ---
+    st.markdown('<div class="section-banner">2. Seçili Adaydan Pozisyon Aç</div>', unsafe_allow_html=True)
+    if long_df.empty and short_df.empty:
+        active_candidates = pd.DataFrame()
+    else:
+        active_candidates = pd.concat([long_df, short_df], ignore_index=True)
+
+    if active_candidates.empty:
+        st.info("Pozisyon açılabilecek aday sinyal bulunamadı.")
+    else:
+        sym_options = active_candidates["Sembol"].tolist()
+        chosen_sym = st.selectbox(
+            "Pozisyon Açılacak Enstrüman",
+            options=sym_options,
+            format_func=lambda s: f"{format_instrument_name(s)} ({s})",
+        )
+        row = active_candidates[active_candidates["Sembol"] == chosen_sym].iloc[0]
+
+        default_side = row["Hareket"] if row.get("Hareket") in ("AL", "SAT") else "AL"
+        default_entry = float(row.get("Giriş", row.get("Açılış", 0.0)))
+        default_tp = float(row.get("TP", 0.0))
+        default_sl = float(row.get("SL", 0.0))
+        pos_ccy = row.get("Para Birimi") or detect_currency(chosen_sym, row.get("Grup", ""))
+        pos_label = row.get("Enstrüman") or format_instrument_name(chosen_sym)
+
+        with st.form("open_position_form"):
+            f1, f2, f3, f4, f5 = st.columns(5)
+            side = f1.selectbox("Yön", options=["AL", "SAT"], index=0 if default_side == "AL" else 1)
+            qty = f2.number_input("Miktar (Adet / Lot)", min_value=0.0001, value=1.0, step=0.1, format="%.4f")
+            entry_price = f3.number_input(f"Giriş Fiyatı ({pos_ccy})", min_value=0.000001, value=default_entry, format="%.6f")
+            tp_price = f4.number_input(f"Hedef / TP ({pos_ccy})", min_value=0.0, value=default_tp, format="%.6f")
+            sl_price = f5.number_input(f"Zarar Durdur / SL ({pos_ccy})", min_value=0.0, value=default_sl, format="%.6f")
+
+            est_notional = qty * entry_price
+            est_risk = abs(entry_price - sl_price) * qty if side == "AL" else abs(sl_price - entry_price) * qty
+            est_reward = abs(tp_price - entry_price) * qty if side == "AL" else abs(entry_price - tp_price) * qty
+            st.caption(
+                f"Tahmini Pozisyon Büyüklüğü: **{est_notional:.2f} {pos_ccy}** | "
+                f"Tahmini Risk: **{est_risk:.2f} {pos_ccy}** | "
+                f"Tahmini Hedef Kâr: **+{est_reward:.2f} {pos_ccy}**"
+            )
+
+            not_txt = st.text_input("Not (opsiyonel)", placeholder="Örn: Sabah açılış kilitli aday")
+            submitted = st.form_submit_button("Portföye Pozisyon Ekle", width="stretch")
+
+            if submitted:
+                positions = load_portfolio()
+                new_pos = {
+                    "ID": f"POS-{datetime.now(IST_TZ).strftime('%Y%m%d-%H%M%S')}-{chosen_sym}",
+                    "Açılış Zamanı": datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M"),
+                    "Kaynak Rapor": selected_file,
+                    "Grup": row.get("Grup", ""),
+                    "Enstrüman": pos_label,
+                    "Para Birimi": pos_ccy,
+                    "Sembol": chosen_sym,
+                    "Yön": side,
+                    "Miktar": float(qty),
+                    "Giriş Fiyatı": float(entry_price),
+                    "TP": float(tp_price),
+                    "SL": float(sl_price),
+                    "Durum": "AÇIK",
+                    "Kapanış Tipi": None,
+                    "Çıkış Fiyatı": None,
+                    "Gerçekleşen K/Z": 0.0,
+                    "Not": not_txt.strip(),
+                }
+                positions.append(new_pos)
+                save_portfolio(positions)
+                st.success(f"{pos_label} ({chosen_sym}, {side}, {pos_ccy}) portföye eklendi.")
+                st.rerun()
+
+    # --- 3. PARA BİRİMİNE GÖRE AYRI PORTFÖY SEKMELERİ ---
+    st.markdown('<div class="section-banner">3. Para Birimine Göre Portföyler</div>', unsafe_allow_html=True)
+
+    tab_usd, tab_try, tab_puan = st.tabs(["USD Portföy", "TRY Portföy (BIST 30)", "Endeks Puanı (PUAN)"])
+    with tab_usd:
+        render_currency_portfolio_tab("USD", positions, price_map, ohlc_map)
+    with tab_try:
+        render_currency_portfolio_tab("TRY", positions, price_map, ohlc_map)
+    with tab_puan:
+        render_currency_portfolio_tab("PUAN", positions, price_map, ohlc_map)
+
+
+if __name__ == "__main__":
+    main()
