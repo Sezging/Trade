@@ -1,15 +1,25 @@
 from datetime import datetime
 import json
 from pathlib import Path
-from zoneinfo import ZoneInfo
+import traceback
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import pandas as pd
 import streamlit as st
 import yfinance as yf
 
-IST_TZ = ZoneInfo("Europe/Istanbul")
+
+def get_ist_tz():
+    try:
+        return ZoneInfo("Europe/Istanbul")
+    except ZoneInfoNotFoundError:
+        from datetime import timezone, timedelta
+        return timezone(timedelta(hours=3))
+
+
+IST_TZ = get_ist_tz()
 BASE_DIR = Path(__file__).resolve().parent
 REPORT_DIR = BASE_DIR / "raporlar"
-REPORT_DIR.mkdir(exist_ok=True)
+REPORT_DIR.mkdir(parents=True, exist_ok=True)
 PORTFOLIO_FILE = REPORT_DIR / "portfoy_test.json"
 
 INSTRUMENT_LABELS: dict[str, str] = {
@@ -89,7 +99,7 @@ def check_password_if_configured() -> bool:
 
     st.title("Giriş — Portföy & Sinyal Paneli")
     entered = st.text_input("Erişim Parolası", type="password")
-    if st.button("Giriş Yap", width="stretch"):
+    if st.button("Giriş Yap", use_container_width=True):
         if entered == expected_pw:
             st.session_state["auth_ok"] = True
             st.rerun()
@@ -581,7 +591,7 @@ def render_currency_portfolio_tab(
                 f"Tahmini K/Z ({ccy})": round(u_pnl, 4) if u_pnl is not None else None,
                 "Not": p.get("Not", ""),
             })
-        st.dataframe(pd.DataFrame(open_rows), width="stretch", hide_index=True)
+        st.dataframe(pd.DataFrame(open_rows), use_container_width=True, hide_index=True)
 
         close_id = st.selectbox(
             f"Manuel Kapatılacak {ccy} Açık Pozisyon",
@@ -597,7 +607,7 @@ def render_currency_portfolio_tab(
             format="%.6f",
             key=f"exit_price_{ccy}",
         )
-        if st.button(f"{close_id} Pozisyonunu Manuel Kapat ({ccy})", width="stretch", key=f"btn_close_{ccy}"):
+        if st.button(f"{close_id} Pozisyonunu Manuel Kapat ({ccy})", use_container_width=True, key=f"btn_close_{ccy}"):
             realized = calc_unrealized_pnl(target_pos, exit_price) or 0.0
             for p in positions:
                 if p["ID"] == close_id:
@@ -613,7 +623,7 @@ def render_currency_portfolio_tab(
 
     st.markdown(f"#### {ccy} Tüm Portföy Kayıtları")
     if ccy_pos:
-        st.dataframe(pd.DataFrame(ccy_pos), width="stretch", hide_index=True)
+        st.dataframe(pd.DataFrame(ccy_pos), use_container_width=True, hide_index=True)
     else:
         st.caption(f"{ccy} için henüz kayıt bulunmuyor.")
 
@@ -628,7 +638,7 @@ def prepare_screener_df(df_raw: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def main() -> None:
+def _run_app() -> None:
     st.set_page_config(page_title="Pozisyon Açılabilir & Portföy Paneli", layout="wide")
 
     if not check_password_if_configured():
@@ -638,7 +648,7 @@ def main() -> None:
     apply_theme_css(dark_mode)
 
     auto_close_enabled = st.sidebar.toggle("Otomatik TP/SL Fitil Kapatma", value=True)
-    if st.sidebar.button("TP/SL Fitil Kontrolünü Şimdi Yenile", width="stretch"):
+    if st.sidebar.button("TP/SL Fitil Kontrolünü Şimdi Yenile", use_container_width=True):
         fetch_live_ohlc_for_symbols.clear()
         st.rerun()
 
@@ -649,7 +659,7 @@ def main() -> None:
     files = get_available_screener_files()
     if not files:
         st.warning("raporlar/ klasöründe henüz screener_*.csv bulunamadı.")
-        if st.button("Günlük Tarama Raporunu Şimdi Üret", width="stretch"):
+        if st.button("Günlük Tarama Raporunu Şimdi Üret", use_container_width=True):
             with st.spinner("Piyasa verileri çekiliyor ve rapor oluşturuluyor..."):
                 ok, info_msg = run_fallback_screener_to_csv()
             if ok:
@@ -694,24 +704,4 @@ def main() -> None:
     available_ccys = sorted(df_screen["Para Birimi"].dropna().unique().tolist()) if "Para Birimi" in df_screen.columns else []
 
     flt1, flt2 = st.columns(2)
-    selected_cand_groups = flt1.multiselect("Grup Filtresi", options=available_groups, default=available_groups, key="cand_group_filter")
-    selected_cand_ccys = flt2.multiselect("Para Birimi Filtresi", options=available_ccys, default=available_ccys, key="cand_ccy_filter")
-
-    render_group_legend(selected_cand_groups or available_groups, dark_mode)
-
-    cand_base = df_screen.copy()
-    if "R/R" in cand_base.columns:
-        cand_base = cand_base[pd.to_numeric(cand_base["R/R"], errors="coerce") >= min_rr]
-    if "Grup" in cand_base.columns:
-        cand_base = cand_base[cand_base["Grup"].isin(selected_cand_groups)]
-    if "Para Birimi" in cand_base.columns:
-        cand_base = cand_base[cand_base["Para Birimi"].isin(selected_cand_ccys)]
-
-    wanted_cols = [
-        "Grup", "Enstrüman", "Sembol", "Para Birimi", "Tarih",
-        "Açılış", "Son", "Giriş", "TP", "SL", "R/R", "Kalite",
-    ]
-    candidate_cols = [c for c in wanted_cols if c in cand_base.columns]
-
-    if "Hareket" in cand_base.columns:
-        long_df = cand_
+    selected_cand_groups = flt1.multiselect("Grup Filtresi", options=available_groups, default=available_
