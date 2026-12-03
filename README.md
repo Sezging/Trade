@@ -1,0 +1,2 @@
+# Trade
+Daily Trade Setups
