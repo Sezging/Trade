@@ -704,4 +704,133 @@ def _run_app() -> None:
     available_ccys = sorted(df_screen["Para Birimi"].dropna().unique().tolist()) if "Para Birimi" in df_screen.columns else []
 
     flt1, flt2 = st.columns(2)
-    selected_cand_groups = flt1.multiselect("Grup Filtresi", options=available_groups, default=available_
+    selected_cand_groups = flt1.multiselect("Grup Filtresi", options=available_groups, default=available_groups, key="cand_group_filter")
+    selected_cand_ccys = flt2.multiselect("Para Birimi Filtresi", options=available_ccys, default=available_ccys, key="cand_ccy_filter")
+
+    render_group_legend(selected_cand_groups or available_groups, dark_mode)
+
+    cand_base = df_screen.copy()
+    if "R/R" in cand_base.columns:
+        cand_base = cand_base[pd.to_numeric(cand_base["R/R"], errors="coerce") >= min_rr]
+    if "Grup" in cand_base.columns:
+        cand_base = cand_base[cand_base["Grup"].isin(selected_cand_groups)]
+    if "Para Birimi" in cand_base.columns:
+        cand_base = cand_base[cand_base["Para Birimi"].isin(selected_cand_ccys)]
+
+    wanted_cols = [
+        "Grup", "Enstrüman", "Sembol", "Para Birimi", "Tarih",
+        "Açılış", "Son", "Giriş", "TP", "SL", "R/R", "Kalite",
+    ]
+    candidate_cols = [c for c in wanted_cols if c in cand_base.columns]
+
+    if "Hareket" in cand_base.columns:
+        long_df = cand_base[cand_base["Hareket"] == "AL"].sort_values(by=["Grup", "R/R"], ascending=[True, False])
+        short_df = cand_base[cand_base["Hareket"] == "SAT"].sort_values(by=["Grup", "R/R"], ascending=[True, False])
+    else:
+        long_df, short_df = pd.DataFrame(), pd.DataFrame()
+
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Pozisyon Açılabilir Long (AL)", len(long_df))
+    k2.metric("Pozisyon Açılabilir Short (SAT)", len(short_df))
+    k3.metric("Aktif R/R Eşiği", f"≥ {min_rr:.2f}")
+
+    st.markdown(f"#### Long Adayları (`AL`) — {len(long_df)} Enstrüman")
+    if long_df.empty:
+        st.info("Seçili filtre ve R/R kriterine uygun Long (`AL`) adayı bulunmuyor.")
+    else:
+        st.dataframe(style_candidate_table(long_df[candidate_cols], dark_mode), use_container_width=True, hide_index=True)
+
+    st.markdown(f"#### Short Adayları (`SAT`) — {len(short_df)} Enstrüman")
+    if short_df.empty:
+        st.info("Seçili filtre ve R/R kriterine uygun Short (`SAT`) adayı bulunmuyor.")
+    else:
+        st.dataframe(style_candidate_table(short_df[candidate_cols], dark_mode), use_container_width=True, hide_index=True)
+
+    st.markdown('<div class="section-banner">2. Seçili Adaydan Pozisyon Aç</div>', unsafe_allow_html=True)
+    active_candidates = pd.DataFrame() if (long_df.empty and short_df.empty) else pd.concat([long_df, short_df], ignore_index=True)
+
+    if active_candidates.empty:
+        st.info("Pozisyon açılabilecek aday sinyal bulunamadı.")
+    else:
+        sym_options = active_candidates["Sembol"].tolist()
+        chosen_sym = st.selectbox(
+            "Pozisyon Açılacak Enstrüman",
+            options=sym_options,
+            format_func=lambda s: f"{format_instrument_name(s)} ({s})",
+        )
+        row = active_candidates[active_candidates["Sembol"] == chosen_sym].iloc[0]
+
+        default_side = row["Hareket"] if row.get("Hareket") in ("AL", "SAT") else "AL"
+        default_entry = float(row.get("Giriş", row.get("Açılış", 0.0)))
+        default_tp = float(row.get("TP", 0.0))
+        default_sl = float(row.get("SL", 0.0))
+        pos_ccy = row.get("Para Birimi") or detect_currency(chosen_sym, row.get("Grup", ""))
+        pos_label = row.get("Enstrüman") or format_instrument_name(chosen_sym)
+
+        with st.form("open_position_form"):
+            f1, f2, f3, f4, f5 = st.columns(5)
+            side = f1.selectbox("Yön", options=["AL", "SAT"], index=0 if default_side == "AL" else 1)
+            qty = f2.number_input("Miktar (Adet / Lot)", min_value=0.0001, value=1.0, step=0.1, format="%.4f")
+            entry_price = f3.number_input(f"Giriş Fiyatı ({pos_ccy})", min_value=0.000001, value=default_entry, format="%.6f")
+            tp_price = f4.number_input(f"Hedef / TP ({pos_ccy})", min_value=0.0, value=default_tp, format="%.6f")
+            sl_price = f5.number_input(f"Zarar Durdur / SL ({pos_ccy})", min_value=0.0, value=default_sl, format="%.6f")
+
+            est_notional = qty * entry_price
+            est_risk = abs(entry_price - sl_price) * qty if side == "AL" else abs(sl_price - entry_price) * qty
+            est_reward = abs(tp_price - entry_price) * qty if side == "AL" else abs(entry_price - tp_price) * qty
+            st.caption(
+                f"Tahmini Pozisyon Büyüklüğü: **{est_notional:.2f} {pos_ccy}** | "
+                f"Tahmini Risk: **{est_risk:.2f} {pos_ccy}** | "
+                f"Tahmini Hedef Kâr: **+{est_reward:.2f} {pos_ccy}**"
+            )
+
+            not_txt = st.text_input("Not (opsiyonel)", placeholder="Örn: Sabah açılış kilitli aday")
+            submitted = st.form_submit_button("Portföye Pozisyon Ekle", use_container_width=True)
+
+            if submitted:
+                positions = load_portfolio()
+                new_pos = {
+                    "ID": f"POS-{datetime.now(IST_TZ).strftime('%Y%m%d-%H%M%S')}-{chosen_sym}",
+                    "Açılış Zamanı": datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M"),
+                    "Kaynak Rapor": selected_file,
+                    "Grup": row.get("Grup", ""),
+                    "Enstrüman": pos_label,
+                    "Para Birimi": pos_ccy,
+                    "Sembol": chosen_sym,
+                    "Yön": side,
+                    "Miktar": float(qty),
+                    "Giriş Fiyatı": float(entry_price),
+                    "TP": float(tp_price),
+                    "SL": float(sl_price),
+                    "Durum": "AÇIK",
+                    "Kapanış Tipi": None,
+                    "Çıkış Fiyatı": None,
+                    "Gerçekleşen K/Z": 0.0,
+                    "Not": not_txt.strip(),
+                }
+                positions.append(new_pos)
+                save_portfolio(positions)
+                st.success(f"{pos_label} ({chosen_sym}, {side}, {pos_ccy}) portföye eklendi.")
+                st.rerun()
+
+    st.markdown('<div class="section-banner">3. Para Birimine Göre Portföyler</div>', unsafe_allow_html=True)
+
+    tab_usd, tab_try, tab_puan = st.tabs(["USD Portföy", "TRY Portföy (BIST 30)", "Endeks Puanı (PUAN)"])
+    with tab_usd:
+        render_currency_portfolio_tab("USD", positions, price_map, ohlc_map)
+    with tab_try:
+        render_currency_portfolio_tab("TRY", positions, price_map, ohlc_map)
+    with tab_puan:
+        render_currency_portfolio_tab("PUAN", positions, price_map, ohlc_map)
+
+
+def main() -> None:
+    try:
+        _run_app()
+    except Exception as exc:
+        st.error(f"Uygulama çalışırken hata oluştu: {exc}")
+        st.code(traceback.format_exc())
+
+
+if __name__ == "__main__":
+    main()
