@@ -122,6 +122,120 @@ def save_portfolio(positions: list[dict]) -> None:
     )
 
 
+def run_fallback_screener_to_csv() -> tuple[bool, str]:
+    """screener_birlesik.py çalışmazsa veya import edilemezse doğrudan CSV üretir."""
+    try:
+        from screener_birlesik import run_daily_screener
+        df_res, _ = run_daily_screener(save_files=True)
+        if df_res is not None and not df_res.empty:
+            return True, f"{len(df_res)} enstrüman taranıp CSV kaydedildi."
+    except Exception as exc:
+        import_err = str(exc)
+    else:
+        import_err = "run_daily_screener boş veri döndürdü."
+
+    # Bağımsız yedek tarama (harici modüle bağımlı olmadan)
+    try:
+        fallback_groups = {
+            "Kripto": ["BTC-USD", "ETH-USD", "SOL-USD", "XRP-USD", "BNB-USD", "PAXG-USD"],
+            "ABD Hisseleri": ["AAPL", "MSFT", "NVDA", "TSLA", "JPM", "COST", "AMD"],
+            "BIST 30": ["THYAO.IS", "ASELS.IS", "GARAN.IS", "KCHOL.IS", "TUPRS.IS"],
+            "Emtia": ["GC=F", "SI=F", "HG=F", "PL=F", "CL=F"],
+            "Endeksler": ["^GSPC", "^GDAXI", "XU100.IS"],
+        }
+        rows: list[dict] = []
+        date_str = datetime.now(IST_TZ).strftime("%Y-%m-%d")
+
+        for grp, syms in fallback_groups.items():
+            raw = yf.download(
+                tickers=syms,
+                period="65d",
+                interval="1d",
+                group_by="ticker",
+                auto_adjust=False,
+                threads=True,
+                progress=False,
+            )
+            if raw is None or raw.empty:
+                continue
+
+            for sym in syms:
+                try:
+                    df_s = raw[sym].dropna(subset=["High", "Low", "Close"]).copy() if len(syms) > 1 else raw.dropna(subset=["High", "Low", "Close"]).copy()
+                    if len(df_s) < 5:
+                        continue
+                    df_s.index = pd.to_datetime(df_s.index)
+                    last_5 = df_s.iloc[-5:]
+                    h5 = float(last_5["High"].max())
+                    l5 = float(last_5["Low"].min())
+                    last_close = float(df_s["Close"].iloc[-1])
+                    open_px = float(df_s["Open"].iloc[-1]) if "Open" in df_s.columns else last_close
+
+                    pivot = (h5 + l5 + open_px) / 3.0
+                    mid = (h5 + l5) / 2.0
+                    diff = mid - pivot
+                    dpr_high = (pivot - diff) if open_px > pivot else mid
+                    dpr_low = (pivot - diff) if open_px < pivot else mid
+
+                    last_dt = df_s.index[-1]
+                    cur_m = df_s[(df_s.index.year == last_dt.year) & (df_s.index.month == last_dt.month)]
+                    mor_base = cur_m.iloc[0] if not cur_m.empty else df_s.iloc[-1]
+                    mor_high = float(mor_base["High"])
+                    mor_low = float(mor_base["Low"])
+
+                    trend, t_score = ("YÜKSELİŞ", 10) if open_px > mor_high else (("DÜŞÜŞ", -1) if open_px < mor_low else ("NÖTR", 0))
+                    sig, s_score = ("AL", 10) if open_px > dpr_high else (("SAT", -1) if open_px < dpr_low else ("NÖTR", 0))
+
+                    r1 = (2.0 * pivot) - l5
+                    s1 = (2.0 * pivot) - h5
+                    ara_destek = (pivot + s1) / 2.0
+                    ara_direnc = (pivot + r1) / 2.0
+
+                    direction = sig if sig in ("AL", "SAT") else ("SAT" if trend == "DÜŞÜŞ" else "AL")
+                    if direction == "AL":
+                        entry, tp, sl = dpr_high, r1, ara_destek
+                        risk, reward = entry - sl, tp - entry
+                    else:
+                        entry, tp, sl = dpr_low, s1, ara_direnc
+                        risk, reward = sl - entry, entry - tp
+
+                    rr = float(reward / risk) if risk > 0 else 0.0
+                    quality = "MÜKEMMEL" if rr > 2.51 else ("İDEAL" if rr > 1.50 else "İŞLEM YAPMA")
+                    prod = t_score * s_score
+                    action = "AL" if prod > 10 else ("SAT" if prod == 1 else "BEKLE")
+
+                    rows.append({
+                        "Grup": grp,
+                        "Sembol": sym,
+                        "Tarih": df_s.index[-1].strftime("%Y-%m-%d"),
+                        "Açılış": round(open_px, 6),
+                        "Son": round(last_close, 6),
+                        "Trend": trend,
+                        "Sinyal": sig,
+                        "Hareket": action,
+                        "Giriş": round(entry, 6),
+                        "TP": round(tp, 6),
+                        "SL": round(sl, 6),
+                        "R/R": round(rr, 2),
+                        "Kalite": quality,
+                        "Pivot": round(pivot, 6),
+                        "MOR Üst": round(mor_high, 6),
+                        "MOR Alt": round(mor_low, 6),
+                        "5DPR Üst": round(dpr_high, 6),
+                        "5DPR Alt": round(dpr_low, 6),
+                    })
+                except Exception:
+                    continue
+
+        if rows:
+            out_path = REPORT_DIR / f"screener_{date_str}.csv"
+            pd.DataFrame(rows).to_csv(out_path, index=False, encoding="utf-8-sig")
+            return True, f"Yedek tarayıcı {len(rows)} enstrüman için {out_path.name} oluşturdu. (Önceki deneme: {import_err})"
+        return False, f"Veri çekilemedi ({import_err})."
+    except Exception as exc2:
+        return False, f"Tarama hatası: {exc2} (Önceki deneme: {import_err})"
+
+
 def get_available_screener_files() -> list[Path]:
     return sorted(REPORT_DIR.glob("screener_*.csv"), reverse=True)
 
