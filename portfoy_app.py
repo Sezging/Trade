@@ -127,10 +127,7 @@ def load_portfolio() -> list[dict]:
             return []
         for item in data:
             if not item.get("Para Birimi"):
-                item["Para Birimi"] = detect_currency(
-                    item.get("Sembol", ""),
-                    item.get("Grup", ""),
-                )
+                item["Para Birimi"] = detect_currency(item.get("Sembol", ""), item.get("Grup", ""))
             if not item.get("Enstrüman"):
                 item["Enstrüman"] = format_instrument_name(item.get("Sembol", ""))
         return data
@@ -139,10 +136,7 @@ def load_portfolio() -> list[dict]:
 
 
 def save_portfolio(positions: list[dict]) -> None:
-    PORTFOLIO_FILE.write_text(
-        json.dumps(positions, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    PORTFOLIO_FILE.write_text(json.dumps(positions, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def run_fallback_screener_to_csv() -> tuple[bool, str]:
@@ -182,10 +176,7 @@ def run_fallback_screener_to_csv() -> tuple[bool, str]:
 
             for sym in syms:
                 try:
-                    if len(syms) > 1:
-                        df_s = raw[sym].dropna(subset=["High", "Low", "Close"]).copy()
-                    else:
-                        df_s = raw.dropna(subset=["High", "Low", "Close"]).copy()
+                    df_s = raw[sym].dropna(subset=["High", "Low", "Close"]).copy() if len(syms) > 1 else raw.dropna(subset=["High", "Low", "Close"]).copy()
                     if len(df_s) < 5:
                         continue
                     df_s.index = pd.to_datetime(df_s.index)
@@ -193,10 +184,7 @@ def run_fallback_screener_to_csv() -> tuple[bool, str]:
                     h5 = float(last_5["High"].max())
                     l5 = float(last_5["Low"].min())
                     last_close = float(df_s["Close"].iloc[-1])
-                    if "Open" in df_s.columns:
-                        open_px = float(df_s["Open"].iloc[-1])
-                    else:
-                        open_px = last_close
+                    open_px = float(df_s["Open"].iloc[-1]) if "Open" in df_s.columns else last_close
 
                     pivot = (h5 + l5 + open_px) / 3.0
                     mid = (h5 + l5) / 2.0
@@ -205,38 +193,20 @@ def run_fallback_screener_to_csv() -> tuple[bool, str]:
                     dpr_low = (pivot - diff) if open_px < pivot else mid
 
                     last_dt = df_s.index[-1]
-                    cur_m = df_s[
-                        (df_s.index.year == last_dt.year)
-                        & (df_s.index.month == last_dt.month)
-                    ]
+                    cur_m = df_s[(df_s.index.year == last_dt.year) & (df_s.index.month == last_dt.month)]
                     mor_base = cur_m.iloc[0] if not cur_m.empty else df_s.iloc[-1]
                     mor_high = float(mor_base["High"])
                     mor_low = float(mor_base["Low"])
 
-                    if open_px > mor_high:
-                        trend, t_score = "YÜKSELİŞ", 10
-                    elif open_px < mor_low:
-                        trend, t_score = "DÜŞÜŞ", -1
-                    else:
-                        trend, t_score = "NÖTR", 0
-
-                    if open_px > dpr_high:
-                        sig, s_score = "AL", 10
-                    elif open_px < dpr_low:
-                        sig, s_score = "SAT", -1
-                    else:
-                        sig, s_score = "NÖTR", 0
+                    trend, t_score = ("YÜKSELİŞ", 10) if open_px > mor_high else (("DÜŞÜŞ", -1) if open_px < mor_low else ("NÖTR", 0))
+                    sig, s_score = ("AL", 10) if open_px > dpr_high else (("SAT", -1) if open_px < dpr_low else ("NÖTR", 0))
 
                     r1 = (2.0 * pivot) - l5
                     s1 = (2.0 * pivot) - h5
                     ara_destek = (pivot + s1) / 2.0
                     ara_direnc = (pivot + r1) / 2.0
 
-                    if sig in ("AL", "SAT"):
-                        direction = sig
-                    else:
-                        direction = "SAT" if trend == "DÜŞÜŞ" else "AL"
-
+                    direction = sig if sig in ("AL", "SAT") else ("SAT" if trend == "DÜŞÜŞ" else "AL")
                     if direction == "AL":
                         entry, tp, sl = dpr_high, r1, ara_destek
                         risk, reward = entry - sl, tp - entry
@@ -245,20 +215,9 @@ def run_fallback_screener_to_csv() -> tuple[bool, str]:
                         risk, reward = sl - entry, entry - tp
 
                     rr = float(reward / risk) if risk > 0 else 0.0
-                    if rr > 2.51:
-                        quality = "MÜKEMMEL"
-                    elif rr > 1.50:
-                        quality = "İDEAL"
-                    else:
-                        quality = "İŞLEM YAPMA"
-
+                    quality = "MÜKEMMEL" if rr > 2.51 else ("İDEAL" if rr > 1.50 else "İŞLEM YAPMA")
                     prod = t_score * s_score
-                    if prod > 10:
-                        action = "AL"
-                    elif prod == 1:
-                        action = "SAT"
-                    else:
-                        action = "BEKLE"
+                    action = "AL" if prod > 10 else ("SAT" if prod == 1 else "BEKLE")
 
                     rows.append({
                         "Grup": grp,
@@ -286,11 +245,7 @@ def run_fallback_screener_to_csv() -> tuple[bool, str]:
         if rows:
             out_path = REPORT_DIR / f"screener_{date_str}.csv"
             pd.DataFrame(rows).to_csv(out_path, index=False, encoding="utf-8-sig")
-            msg = (
-                f"Yedek tarayıcı {len(rows)} enstrüman için "
-                f"{out_path.name} oluşturdu. (Önceki: {import_err})"
-            )
-            return True, msg
+            return True, f"Yedek tarayıcı {len(rows)} enstrüman için {out_path.name} oluşturdu. (Önceki: {import_err})"
         return False, f"Veri çekilemedi ({import_err})."
     except Exception as exc2:
         return False, f"Tarama hatası: {exc2} (Önceki: {import_err})"
@@ -306,9 +261,7 @@ def calc_unrealized_pnl(pos: dict, current_price: float | None) -> float | None:
     qty = float(pos.get("Miktar", 0.0))
     entry = float(pos.get("Giriş Fiyatı", 0.0))
     side = pos.get("Yön", "AL")
-    if side == "AL":
-        return (current_price - entry) * qty
-    return (entry - current_price) * qty
+    return (current_price - entry) * qty if side == "AL" else (entry - current_price) * qty
 
 
 @st.cache_data(ttl=180)
@@ -373,4 +326,155 @@ def evaluate_and_autoclose_positions(
         if pos.get("Durum") != "AÇIK":
             continue
 
-        sym = str(pos.get("Sem
+        sym = str(pos.get("Sembol", ""))
+        side = str(pos.get("Yön", "AL")).upper()
+        tp = float(pos.get("TP", 0.0))
+        sl = float(pos.get("SL", 0.0))
+        ccy = pos.get("Para Birimi") or detect_currency(sym, pos.get("Grup", ""))
+        label = pos.get("Enstrüman") or format_instrument_name(sym)
+
+        open_ts_raw = str(pos.get("Açılış Zamanı", ""))[:10]
+        try:
+            open_date = pd.to_datetime(open_ts_raw).normalize()
+        except Exception:
+            open_date = None
+
+        df_s = ohlc_map.get(sym)
+        bars_to_check = pd.DataFrame()
+        if df_s is not None and not df_s.empty:
+            if open_date is not None:
+                bars_to_check = df_s[df_s.index.normalize() >= open_date]
+            if bars_to_check.empty:
+                bars_to_check = df_s.tail(1)
+
+        hit_reason: str | None = None
+        exit_px: float | None = None
+
+        if not bars_to_check.empty:
+            for _, bar in bars_to_check.iterrows():
+                b_high = float(bar["High"])
+                b_low = float(bar["Low"])
+                if side == "AL":
+                    if sl > 0 and b_low <= sl:
+                        hit_reason, exit_px = "OTO-SL", sl
+                        break
+                    if tp > 0 and b_high >= tp:
+                        hit_reason, exit_px = "OTO-TP", tp
+                        break
+                else:
+                    if sl > 0 and b_high >= sl:
+                        hit_reason, exit_px = "OTO-SL", sl
+                        break
+                    if tp > 0 and b_low <= tp:
+                        hit_reason, exit_px = "OTO-TP", tp
+                        break
+
+        if hit_reason is None and sym in live_price_map:
+            last_px = float(live_price_map[sym])
+            if side == "AL":
+                if sl > 0 and last_px <= sl:
+                    hit_reason, exit_px = "OTO-SL", sl
+                elif tp > 0 and last_px >= tp:
+                    hit_reason, exit_px = "OTO-TP", tp
+            else:
+                if sl > 0 and last_px >= sl:
+                    hit_reason, exit_px = "OTO-SL", sl
+                elif tp > 0 and last_px <= tp:
+                    hit_reason, exit_px = "OTO-TP", tp
+
+        if hit_reason is not None and exit_px is not None:
+            realized = calc_unrealized_pnl(pos, exit_px) or 0.0
+            pos["Durum"] = "KAPALI"
+            pos["Kapanış Tipi"] = hit_reason
+            pos["Çıkış Zamanı"] = now_str
+            pos["Çıkış Fiyatı"] = round(float(exit_px), 6)
+            pos["Gerçekleşen K/Z"] = round(float(realized), 6)
+            changed = True
+            closed_events.append(f"{label} ({sym} - {side}) [{hit_reason}] @ {exit_px:.4f} -> K/Z: {realized:+.4f} {ccy}")
+
+    if changed:
+        save_portfolio(positions)
+
+    return positions, closed_events, live_price_map
+
+
+def apply_theme_css(dark_mode: bool) -> None:
+    if dark_mode:
+        bg_app, bg_card, bg_sidebar = "#0b1120", "#111827", "#0f172a"
+        text_main, text_muted = "#f1f5f9", "#94a3b8"
+        border_col = "rgba(148, 163, 184, 0.18)"
+    else:
+        bg_app, bg_card, bg_sidebar = "#f8fafc", "#ffffff", "#f1f5f9"
+        text_main, text_muted = "#0f172a", "#475569"
+        border_col = "rgba(15, 23, 42, 0.12)"
+
+    st.markdown(
+        f"""
+        <style>
+            .stApp {{ background-color: {bg_app}; color: {text_main}; }}
+            [data-testid="stSidebar"] {{ background-color: {bg_sidebar}; border-right: 1px solid {border_col}; }}
+            [data-testid="stMetric"] {{
+                background-color: {bg_card};
+                border: 1px solid {border_col};
+                border-radius: 12px;
+                padding: 14px 16px;
+            }}
+            [data-testid="stMetricLabel"] {{ color: {text_muted}; }}
+            .section-banner {{
+                background: {bg_card};
+                border: 1px solid {border_col};
+                border-left: 5px solid #38bdf8;
+                border-radius: 10px;
+                padding: 10px 16px;
+                margin: 14px 0 10px 0;
+                font-weight: 600;
+            }}
+            .legend-pill {{
+                display: inline-block;
+                padding: 4px 10px;
+                border-radius: 999px;
+                font-size: 12px;
+                font-weight: 600;
+                margin-right: 6px;
+                margin-bottom: 6px;
+                border: 1px solid {border_col};
+            }}
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def style_candidate_table(df_in: pd.DataFrame, dark_mode: bool):
+    palette = GROUP_PALETTE_DARK if dark_mode else GROUP_PALETTE_LIGHT
+    default_bg = "rgba(148, 163, 184, 0.10)" if dark_mode else "#f1f5f9"
+    default_fg = "#e2e8f0" if dark_mode else "#1e293b"
+    rr_fg = "#86efac" if dark_mode else "#166534"
+
+    def _row_style(row: pd.Series) -> list[str]:
+        grp = str(row.get("Grup", ""))
+        bg, fg = palette.get(grp, (default_bg, default_fg))
+        styles = []
+        for col in row.index:
+            if col == "Grup":
+                styles.append(f"background-color: {bg}; color: {fg}; font-weight: 700;")
+            elif col == "Enstrüman":
+                styles.append(f"background-color: {bg}; font-weight: 600;")
+            elif col == "R/R":
+                styles.append(f"background-color: {bg}; color: {rr_fg}; font-weight: 700;")
+            else:
+                styles.append(f"background-color: {bg};")
+        return styles
+
+    fmt_map = {c: "{:.4f}" for c in ["Açılış", "Son", "Giriş", "TP", "SL"] if c in df_in.columns}
+    if "R/R" in df_in.columns:
+        fmt_map["R/R"] = "{:.2f}"
+    return df_in.style.apply(_row_style, axis=1).format(fmt_map, na_rep="-")
+
+
+def render_group_legend(groups: list[str], dark_mode: bool) -> None:
+    palette = GROUP_PALETTE_DARK if dark_mode else GROUP_PALETTE_LIGHT
+    default_bg = "rgba(148, 163, 184, 0.12)" if dark_mode else "#f1f5f9"
+    default_fg = "#e2e8f0" if dark_mode else "#1e293b"
+    pills = [
+        f'<span class="legend-pill" style="background:{palette.get(g, (default_bg,
