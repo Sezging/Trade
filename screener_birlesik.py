@@ -407,21 +407,14 @@ def fetch_crypto_03_opens_batch(
         return opens_map
 
     current_ist = now_ist.astimezone(IST)
-    start_ist = current_ist.replace(
-        hour=CRYPTO_ROLLOVER_TIME.hour,
-        minute=CRYPTO_ROLLOVER_TIME.minute,
-        second=0,
-        microsecond=0,
-    )
-    if current_ist < start_ist:
-        start_ist = start_ist - timedelta(days=1)
-    end_ist = start_ist + timedelta(hours=2)
+    target_day = current_ist.date()
+    if current_ist.time() < CRYPTO_ROLLOVER_TIME:
+        target_day = target_day - timedelta(days=1)
 
     try:
         intra = yf.download(
             tickers=unique_syms,
-            start=start_ist.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%d %H:%M:%S"),
-            end=end_ist.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%d %H:%M:%S"),
+            period="5d",
             interval="1h",
             group_by="ticker",
             auto_adjust=False,
@@ -441,9 +434,13 @@ def fetch_crypto_03_opens_batch(
             return None
         idx = pd.to_datetime(df_clean.index)
         idx_ist = idx.tz_localize("UTC").tz_convert(IST) if idx.tz is None else idx.tz_convert(IST)
-        match_03 = df_clean[idx_ist.hour == CRYPTO_ROLLOVER_TIME.hour]
-        target = match_03 if not match_03.empty else df_clean
-        return safe_float(target["Open"].iloc[0], default=0.0) or None
+        mask_day_03 = (idx_ist.date == target_day) & (idx_ist.hour == CRYPTO_ROLLOVER_TIME.hour)
+        matched = df_clean[mask_day_03]
+        if matched.empty:
+            matched = df_clean[idx_ist.hour == CRYPTO_ROLLOVER_TIME.hour]
+        target = matched if not matched.empty else df_clean
+        val = safe_float(target["Open"].iloc[0], default=0.0)
+        return val if val > 0 else None
 
     if not isinstance(intra.columns, pd.MultiIndex):
         px = _extract_03(intra)

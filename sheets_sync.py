@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -62,6 +63,119 @@ ARCHIVE_HEADERS = [
     "Kilit Modu",
 ]
 
+PORTFOLIO_NUMERIC_COLS = (
+    "Miktar",
+    "Giriş Fiyatı",
+    "TP",
+    "SL",
+    "Çıkış Fiyatı",
+    "Gerçekleşen K/Z",
+)
+
+ARCHIVE_NUMERIC_COLS = (
+    "Açılış",
+    "Son",
+    "Giriş",
+    "TP",
+    "SL",
+    "R/R",
+    "Pivot",
+    "MOR Üst",
+    "MOR Alt",
+    "5DPR Üst",
+    "5DPR Alt",
+)
+
+
+def _recover_corrupted_sheet_number(num: float, col_name: str = "", row_ctx: dict[str, Any] | None = None) -> float:
+    """
+    Google Sheets bölgesel ayarı yüzünden ondalık ayraçları silinip şişmiş tam sayıları
+    mümkün olduğunca makul fiyat/oran ölçeğine geri döndürür.
+    """
+    if col_name == "Miktar":
+        return num
+
+    if col_name == "R/R":
+        # R/R normalde 0 - 20 aralığındadır; 169 gibi değerler 1.69 demektir
+        val = num
+        while val > 25.0:
+            val /= 100.0
+        return round(val, 4)
+
+    if math.isnan(num) or math.isinf(num):
+        return 0.0
+
+    # Tam sayı gibi görünmüyorsa zaten ondalığı korunmuştur
+    if not float(num).is_integer():
+        return num
+
+    abs_val = abs(num)
+    sign = -1.0 if num < 0 else 1.0
+    sym = str((row_ctx or {}).get("Sembol", "")).upper()
+    grp = str((row_ctx or {}).get("Grup", "")).upper()
+
+    # Kripto coin fiyatları genelde 0.0001 - 150000 aralığındadır; 7+ basamaklı tam sayılar ondalıksız kalmış olabilir
+    if "KRIPTO" in grp or sym.endswith("-USD"):
+        if sym.startswith(("BTC-", "PAXG-")):
+            if abs_val >= 10_000_000:
+                return sign * (abs_val / 1_000_000.0)
+        else:
+            if abs_val >= 1_000_000:
+                return sign * (abs_val / 1_000_000.0)
+        return num
+
+    # BIST hisseleri / endeksler / ABD hisseleri / emtia
+    if abs_val >= 100_000_000:
+        return sign * (abs_val / 1_000_000.0)
+    if abs_val >= 10_000_000 and col_name in ("Giriş Fiyatı", "TP", "SL", "Çıkış Fiyatı", "Açılış", "Son", "Giriş", "Pivot", "MOR Üst", "MOR Alt", "5DPR Üst", "5DPR Alt"):
+        return sign * (abs_val / 1_000_000.0)
+
+    return num
+
+
+def _parse_number(val: Any, col_name: str = "", row_ctx: dict[str, Any] | None = None) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        num = float(val)
+        if math.isnan(num) or math.isinf(num):
+            return None
+        return _recover_corrupted_sheet_number(num, col_name=col_name, row_ctx=row_ctx)
+
+    s = str(val).strip()
+    if not s or s == "-":
+        return None
+
+    s = s.replace(" ", "").replace("\u00a0", "")
+    for unit in ("TRY", "USD", "PUAN", "$", "₺"):
+        s = s.replace(unit, "")
+    s = s.strip()
+    if not s or s == "-":
+        return None
+
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        s = s.replace(",", ".")
+
+    try:
+        num = float(s)
+        if math.isnan(num) or math.isinf(num):
+            return None
+        return _recover_corrupted_sheet_number(num, col_name=col_name, row_ctx=row_ctx)
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_sheet_number(val: Any, col_name: str = "", row_ctx: dict[str, Any] | None = None) -> Any:
+    if val is None or val == "":
+        return ""
+    parsed = _parse_number(val, col_name=col_name, row_ctx=row_ctx)
+    return val if parsed is None else parsed
+
 
 def _get_sheet_id() -> str:
     sid = os.getenv("GOOGLE_SHEET_ID", "").strip()
@@ -91,7 +205,12 @@ def _get_credentials() -> Credentials | None:
 
     raw_json = os.getenv("GCP_SERVICE_ACCOUNT_JSON", "").strip()
     if raw_json:
-        return Credentials.from_service_account_info(json.loads(raw_json), scopes=SCOPES)
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                return Credentials.from_service_account_info(parsed, scopes=SCOPES)
+        except Exception:
+            return None
 
     env_path = os.getenv("GCP_SERVICE_ACCOUNT_FILE", "").strip()
     candidates: list[Path] = []
@@ -106,7 +225,10 @@ def _get_credentials() -> Credentials | None:
     for cand in candidates:
         p = cand.resolve()
         if p.exists() and p.is_file():
-            return Credentials.from_service_account_file(str(p), scopes=SCOPES)
+            try:
+                return Credentials.from_service_account_file(str(p), scopes=SCOPES)
+            except Exception:
+                return None
     return None
 
 
@@ -132,7 +254,7 @@ def _get_or_create_ws(sh: gspread.Spreadsheet, title: str, headers: list[str]) -
         ws = sh.add_worksheet(title=title, rows=500, cols=max(10, len(headers)))
     first_row = ws.row_values(1)
     if not first_row:
-        ws.update(values=[headers], range_name="A1")
+        ws.update(values=[headers], range_name="A1", value_input_option="USER_ENTERED")
     return ws
 
 
@@ -148,6 +270,11 @@ def read_portfolio_from_sheet() -> list[dict[str, Any]]:
         for null_col in ("Kapanış Tipi", "Çıkış Zamanı", "Çıkış Fiyatı"):
             if item.get(null_col) == "":
                 item[null_col] = None
+        for num_col in PORTFOLIO_NUMERIC_COLS:
+            if num_col in item and item.get(num_col) not in (None, ""):
+                parsed = _parse_number(item.get(num_col), col_name=num_col, row_ctx=item)
+                if parsed is not None:
+                    item[num_col] = parsed
         cleaned.append(item)
     return cleaned
 
@@ -157,12 +284,18 @@ def write_portfolio_to_sheet(positions: list[dict[str, Any]]) -> None:
     ws = _get_or_create_ws(sh, "portfoy", PORTFOLIO_HEADERS)
     rows: list[list[Any]] = []
     for pos in positions:
-        rows.append([
-            "" if pos.get(col) is None else pos.get(col)
-            for col in PORTFOLIO_HEADERS
-        ])
+        row_vals: list[Any] = []
+        for col in PORTFOLIO_HEADERS:
+            v = pos.get(col)
+            if v is None:
+                row_vals.append("")
+            elif col in PORTFOLIO_NUMERIC_COLS:
+                row_vals.append(_to_sheet_number(v, col_name=col, row_ctx=pos))
+            else:
+                row_vals.append(v)
+        rows.append(row_vals)
     ws.clear()
-    ws.update(values=[PORTFOLIO_HEADERS] + rows, range_name="A1")
+    ws.update(values=[PORTFOLIO_HEADERS] + rows, range_name="A1", value_input_option="USER_ENTERED")
 
 
 def read_daily_lock_from_sheet(date_str: str) -> dict[str, dict[str, Any]]:
@@ -197,7 +330,7 @@ def write_daily_lock_to_sheet(date_str: str, entries: dict[str, dict[str, Any]])
     for k, payload in entries.items():
         kept_rows.append([date_str, k, json.dumps(payload, ensure_ascii=False)])
     ws.clear()
-    ws.update(values=[LOCK_HEADERS] + kept_rows, range_name="A1")
+    ws.update(values=[LOCK_HEADERS] + kept_rows, range_name="A1", value_input_option="USER_ENTERED")
 
 
 def write_screener_archive_to_sheet(rows: list[dict[str, Any]], worksheet_title: str = "screener_arsiv") -> None:
@@ -210,10 +343,16 @@ def write_screener_archive_to_sheet(rows: list[dict[str, Any]], worksheet_title:
     for r in existing:
         day_val = str(r.get("Rapor Günü", "")).strip()
         if day_val not in target_days:
-            kept_rows.append(["" if r.get(h) is None else r.get(h) for h in ARCHIVE_HEADERS])
+            kept_rows.append([
+                "" if r.get(h) is None else (_to_sheet_number(r.get(h), col_name=h, row_ctx=r) if h in ARCHIVE_NUMERIC_COLS else r.get(h))
+                for h in ARCHIVE_HEADERS
+            ])
 
     new_rows: list[list[Any]] = [
-        ["" if r.get(h) is None else r.get(h) for h in ARCHIVE_HEADERS]
+        [
+            "" if r.get(h) is None else (_to_sheet_number(r.get(h), col_name=h, row_ctx=r) if h in ARCHIVE_NUMERIC_COLS else r.get(h))
+            for h in ARCHIVE_HEADERS
+        ]
         for r in rows
     ]
 
@@ -222,7 +361,7 @@ def write_screener_archive_to_sheet(rows: list[dict[str, Any]], worksheet_title:
     if ws.row_count < needed_rows:
         ws.resize(rows=needed_rows, cols=len(ARCHIVE_HEADERS))
     ws.clear()
-    ws.update(values=all_data, range_name="A1")
+    ws.update(values=all_data, range_name="A1", value_input_option="USER_ENTERED")
 
 
 def read_screener_archive_from_sheet(worksheet_title: str = "screener_arsiv") -> list[dict[str, Any]]:
@@ -237,70 +376,10 @@ def read_screener_archive_from_sheet(worksheet_title: str = "screener_arsiv") ->
         day_val = str(item.get("Rapor Günü") or item.get("Tarih") or "").strip()
         if day_val:
             item["Rapor Günü"] = day_val
+        for num_col in ARCHIVE_NUMERIC_COLS:
+            if num_col in item and item.get(num_col) not in (None, ""):
+                parsed = _parse_number(item.get(num_col), col_name=num_col, row_ctx=item)
+                if parsed is not None:
+                    item[num_col] = parsed
         cleaned.append(item)
     return cleaned
-
-def _parse_number_tr_us(val: Any, default: float = 0.0) -> float:
-    if val is None or val == "":
-        return default
-    if isinstance(val, (int, float)):
-        num = float(val)
-        return default if (num != num or num in (float("inf"), float("-inf"))) else num
-    s = str(val).strip().replace(" ", "").replace("\u00a0", "")
-    for unit in ("TRY", "USD", "PUAN", "$", "₺"):
-        s = s.replace(unit, "")
-    if not s or s == "-":
-        return default
-    if "," in s and "." in s:
-        if s.rfind(",") > s.rfind("."):
-            s = s.replace(".", "").replace(",", ".")
-        else:
-            s = s.replace(",", "")
-    elif "," in s:
-        s = s.replace(",", ".")
-    try:
-        num = float(s)
-        return default if (num != num or num in (float("inf"), float("-inf"))) else num
-    except (TypeError, ValueError):
-        return default
-
-
-NUMERIC_PORTFOLIO_COLS = ("Miktar", "Giriş Fiyatı", "TP", "SL", "Çıkış Fiyatı", "Gerçekleşen K/Z")
-
-
-def read_portfolio_from_sheet() -> list[dict[str, Any]]:
-    sh = get_spreadsheet()
-    ws = _get_or_create_ws(sh, "portfoy", PORTFOLIO_HEADERS)
-    records = ws.get_all_records(value_render_option="UNFORMATTED_VALUE")
-    cleaned: list[dict[str, Any]] = []
-    for r in records:
-        if not isinstance(r, dict) or not str(r.get("Sembol", "")).strip():
-            continue
-        item = dict(r)
-        for null_col in ("Kapanış Tipi", "Çıkış Zamanı", "Çıkış Fiyatı"):
-            if item.get(null_col) == "":
-                item[null_col] = None
-        for num_col in NUMERIC_PORTFOLIO_COLS:
-            if item.get(num_col) is not None:
-                item[num_col] = _parse_number_tr_us(item.get(num_col), 0.0)
-        cleaned.append(item)
-    return cleaned
-
-
-def write_portfolio_to_sheet(positions: list[dict[str, Any]]) -> None:
-    sh = get_spreadsheet()
-    ws = _get_or_create_ws(sh, "portfoy", PORTFOLIO_HEADERS)
-    rows: list[list[Any]] = []
-    for pos in positions:
-        row_vals: list[Any] = []
-        for col in PORTFOLIO_HEADERS:
-            v = pos.get(col)
-            if v is None:
-                row_vals.append("")
-            elif col in NUMERIC_PORTFOLIO_COLS:
-                row_vals.append(_parse_number_tr_us(v, 0.0))
-            else:
-                row_vals.append(v)
-        rows.append(row_vals)
-    ws.clear()
-    ws.update(values=[PORTFOLIO_HEADERS] + rows, range_name="A1", value_input_option="USER_ENTERED")
