@@ -1468,7 +1468,12 @@ def run_dashboard() -> None:
             default=list(GROUPS.keys()),
         )
 
-        st.header("2. Sinyal & R/R Filtresi")
+        st.header("2. Piyasa, Sinyal & R/R Filtresi")
+        market_filter = st.multiselect(
+            "Piyasa Durumu Filtresi",
+            options=["AÇIK", "KAPALI"],
+            default=["AÇIK"],
+        )
         action_filter = st.multiselect(
             "Hareket Filtresi",
             options=["AL", "SAT", "BEKLE", "-"],
@@ -1562,6 +1567,11 @@ def run_dashboard() -> None:
         df_screen = df_screen.rename(columns={"Piyasa Durumu": "Piyasa"})
     if "Grup" in df_screen.columns:
         df_screen["Grup"] = df_screen["Grup"].astype(str).map(normalize_group)
+        df_screen["Piyasa"] = np.where(
+            df_screen["Grup"].map(lambda g: is_market_open_for_group(g, now_ist)),
+            "AÇIK",
+            "KAPALI",
+        )
         if selected_groups:
             norm_sel = [normalize_group(g) for g in selected_groups]
             df_screen = df_screen[df_screen["Grup"].isin(norm_sel)]
@@ -1619,7 +1629,12 @@ def run_dashboard() -> None:
     m4.metric("Aktif AL / SAT", f"{int((df_screen['Hareket'] == 'AL').sum())} / {int((df_screen['Hareket'] == 'SAT').sum())}")
     m5.metric(f"R/R ≥ {min_rr:.2f}", int((rr_num >= min_rr).sum()) if not rr_num.empty else 0)
 
-    filtered = df_screen[df_screen["Hareket"].isin(action_filter)].copy()
+    # Görüntüleme filtresi (yalnızca ekranda gösterilecek satırları süzer; CSV ve hesaplara dokunmaz)
+    filtered = df_screen.copy()
+    if "Piyasa" in filtered.columns:
+        filtered = filtered[filtered["Piyasa"].isin(market_filter)]
+    if "Hareket" in filtered.columns:
+        filtered = filtered[filtered["Hareket"].isin(action_filter)]
     if "R/R" in filtered.columns:
         rr_f = pd.to_numeric(filtered["R/R"], errors="coerce")
         filtered = filtered[rr_f >= min_rr]
