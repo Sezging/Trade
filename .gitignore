@@ -1,1 +1,42 @@
+# Python bayt kodu ve derleme çıktıları
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
 
+# Sanal ortamlar ve yerel ortam/gizli dosyalar
+.venv/
+venv/
+env/
+ENV/
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+*service_account*.json
+credentials*.json
+*.pem
+*.key
+*.p12
+
+# Editör ve işletim sistemi dosyaları
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Rapor klasörü: günlük CSV raporları takip edilsin, geçici/ikincil çıktılar dışarıda kalsın
+raporlar/*
+!raporlar/screener_*.csv
+raporlar/*.xlsx
+raporlar/karar_kilidi_*.json
+raporlar/portfoy_test.json
+raporlar/.tmp_*
