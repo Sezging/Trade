@@ -19,6 +19,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -57,13 +59,28 @@ jobs:
       - name: Commit and push report if changed
         run: |
           set -euo pipefail
+          BRANCH="${GITHUB_REF#refs/heads/}"
+          [ -n "$BRANCH" ] || BRANCH="main"
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git pull --rebase origin "${GITHUB_REF#refs/heads/}" || true
           git add -f raporlar/screener_*.csv || true
+
           if git diff --staged --quiet; then
             echo "Commit edilecek yeni veya degisen CSV raporu yok."
-          else
-            git commit -m "chore: update daily screener report ($(TZ=Europe/Istanbul date +%F))"
-            git push
+            exit 0
           fi
+
+          git commit -m "chore: update daily screener report ($(TZ=Europe/Istanbul date +%F))"
+
+          for attempt in 1 2 3; do
+            git pull --rebase --autostash origin "$BRANCH"
+            if git push origin "HEAD:$BRANCH"; then
+              echo "Rapor basariyla GitHub'a gonderildi."
+              exit 0
+            fi
+            echo "Push denemesi $attempt basarisiz oldu, tekrar deneniyor..."
+            sleep 2
+          done
+
+          exit 1
