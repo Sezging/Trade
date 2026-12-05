@@ -16,6 +16,15 @@ import plotly.graph_objects as go
 import streamlit as st
 import yfinance as yf
 
+from sheets_sync import (
+    read_daily_lock_from_sheet,
+    read_portfolio_from_sheet,
+    read_screener_archive_from_sheet,
+    sheets_enabled,
+    write_daily_lock_to_sheet,
+    write_portfolio_to_sheet,
+)
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -98,8 +107,34 @@ def atomic_write_text(target_path: Path, content: str, encoding: str = "utf-8") 
 
 
 def safe_float(val, default: float = 0.0) -> float:
-    try:
+    if val is None:
+        return default
+    if isinstance(val, (int, float, np.number)):
         num = float(val)
+        return default if (np.isnan(num) or np.isinf(num)) else num
+
+    s = str(val).strip()
+    if not s or s == "-":
+        return default
+
+    # Para birimi / boşluk temizliği
+    s = s.replace(" ", "").replace("\u00a0", "")
+    for unit in ("TRY", "USD", "PUAN", "$", "₺"):
+        s = s.replace(unit, "")
+    s = s.strip()
+
+    if "," in s and "." in s:
+        # Hangisi son geliyorsa o ondalık ayraçtır
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        # Tek virgül varsa ondalık ayraç kabul et (örn. 3,000452 veya 109,02)
+        s = s.replace(",", ".")
+
+    try:
+        num = float(s)
         return default if (np.isnan(num) or np.isinf(num)) else num
     except (TypeError, ValueError):
         return default
@@ -201,36 +236,52 @@ def lock_file_for_date(date_str: str) -> Path:
     return REPORT_DIR / f"karar_kilidi_{safe_date}.json"
 
 
-def load_daily_lock(date_str: str) -> dict[str, object]:
+def _load_local_daily_lock(date_str: str) -> dict[str, dict]:
     p = lock_file_for_date(date_str)
     if not p.exists():
-        return {"single_run_day": date_str, "entries": {}}
+        return {}
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(data, dict) and isinstance(data.get("entries"), dict):
-            return {
-                "single_run_day": str(data.get("single_run_day") or date_str),
-                "entries": data["entries"],
-            }
+            return dict(data["entries"])
         if isinstance(data, dict):
-            return {"single_run_day": date_str, "entries": data}
-        return {"single_run_day": date_str, "entries": {}}
+            return dict(data)
+        return {}
     except Exception as exc:
-        logger.warning("Günlük kilit okunamadı (%s): %s", p.name, exc)
-        return {"single_run_day": date_str, "entries": {}}
+        logger.warning("Yerel günlük kilit okunamadı (%s): %s", p.name, exc)
+        return {}
+
+
+def load_daily_lock(date_str: str) -> dict[str, object]:
+    local_entries = _load_local_daily_lock(date_str)
+    if sheets_enabled():
+        try:
+            sheet_entries = read_daily_lock_from_sheet(date_str)
+            merged = dict(local_entries)
+            merged.update(sheet_entries)
+            return {"single_run_day": date_str, "entries": merged}
+        except Exception as exc:
+            logger.warning("Google Sheets günlük kilit okunamadı (%s), yerel kilit kullanılıyor: %s", date_str, exc)
+    return {"single_run_day": date_str, "entries": local_entries}
 
 
 def save_daily_lock(date_str: str, lock_bundle: dict[str, object]) -> None:
+    entries = lock_bundle.get("entries", {})
     payload = {
         "single_run_day": date_str,
         "locked_at_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
-        "entries": lock_bundle.get("entries", {}),
+        "entries": entries,
     }
     atomic_write_text(
         lock_file_for_date(date_str),
         json.dumps(payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    if sheets_enabled() and isinstance(entries, dict):
+        try:
+            write_daily_lock_to_sheet(date_str, entries)
+        except Exception as exc:
+            logger.warning("Google Sheets günlük kilit yazılamadı (%s): %s", date_str, exc)
 
 
 def fetch_daily_batch(symbols: list[str], period: str = "65d") -> dict[str, pd.DataFrame]:
@@ -661,26 +712,40 @@ def update_live_wicks_in_csv(csv_path: Path, now_ist: datetime | None = None) ->
     return df
 
 
-def load_portfolio_records() -> list[dict]:
+def _filter_valid_portfolio_items(raw_items: list[dict]) -> list[dict]:
+    valid_records: list[dict] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        qty = safe_float(item.get("Miktar"), 0.0)
+        entry = safe_float(item.get("Giriş Fiyatı"), 0.0)
+        if qty <= 0 or entry <= 0:
+            continue
+        valid_records.append(item)
+    return valid_records
+
+
+def _load_local_portfolio_records() -> list[dict]:
     if not PORTFOLIO_FILE.exists():
         return []
     try:
         data = json.loads(PORTFOLIO_FILE.read_text(encoding="utf-8"))
         if not isinstance(data, list):
             return []
-        valid_records: list[dict] = []
-        for item in data:
-            if not isinstance(item, dict):
-                continue
-            qty = safe_float(item.get("Miktar"), 0.0)
-            entry = safe_float(item.get("Giriş Fiyatı"), 0.0)
-            if qty <= 0 or entry <= 0:
-                continue
-            valid_records.append(item)
-        return valid_records
+        return _filter_valid_portfolio_items(data)
     except Exception as exc:
-        logger.warning("Portföy dosyası okunamadı: %s", exc)
+        logger.warning("Yerel portföy dosyası okunamadı: %s", exc)
         return []
+
+
+def load_portfolio_records() -> list[dict]:
+    if sheets_enabled():
+        try:
+            sheet_records = read_portfolio_from_sheet()
+            return _filter_valid_portfolio_items(sheet_records)
+        except Exception as exc:
+            logger.warning("Google Sheets portföy okunamadı, yerel JSON kullanılıyor: %s", exc)
+    return _load_local_portfolio_records()
 
 
 def save_portfolio_records(positions: list[dict]) -> None:
@@ -689,6 +754,11 @@ def save_portfolio_records(positions: list[dict]) -> None:
         json.dumps(positions, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    if sheets_enabled():
+        try:
+            write_portfolio_to_sheet(positions)
+        except Exception as exc:
+            logger.warning("Google Sheets portföy yazılamadı: %s", exc)
 
 
 def get_screener_signal_direction(df_screen: pd.DataFrame, sym: str) -> str | None:
@@ -848,6 +918,38 @@ def build_trade_results_df(
 
 def list_saved_reports() -> list[Path]:
     return sorted(REPORT_DIR.glob("screener_*.csv"), reverse=True)
+
+
+SHEETS_ARCHIVE_PREFIX = "sheets_arsiv:"
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def cached_load_sheets_archive_df() -> pd.DataFrame:
+    if not sheets_enabled():
+        return pd.DataFrame()
+    try:
+        rows = read_screener_archive_from_sheet("screener_arsiv")
+        return pd.DataFrame(rows) if rows else pd.DataFrame()
+    except Exception as exc:
+        logger.warning("Google Sheets screener_arsiv okunamadı: %s", exc)
+        return pd.DataFrame()
+
+
+def get_available_archive_options(local_files: list[Path], sheets_df: pd.DataFrame) -> list[str]:
+    options: list[str] = [f.name for f in local_files]
+    if sheets_df is not None and not sheets_df.empty:
+        day_col = "Rapor Günü" if "Rapor Günü" in sheets_df.columns else ("Tarih" if "Tarih" in sheets_df.columns else None)
+        if day_col:
+            days = sorted(
+                {str(d).strip() for d in sheets_df[day_col].dropna().tolist() if str(d).strip()},
+                reverse=True,
+            )
+            local_names = set(options)
+            for d in days:
+                csv_like = f"screener_{d}.csv"
+                if csv_like not in local_names:
+                    options.append(f"{SHEETS_ARCHIVE_PREFIX}{d}")
+    return options
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -1149,13 +1251,15 @@ def run_dashboard() -> None:
     now_ist = datetime.now(IST)
     today_csv_name = today_report_filename(now_ist)
     crypto_03_ok = is_crypto_0300_window_ready(now_ist)
+    sheets_ok = sheets_enabled()
     mkt_badges = " | ".join(
         f"{g}: {'AÇIK' if is_market_open_for_group(g, now_ist) else 'KAPALI'}"
         for g in GROUPS
     )
     st.caption(
         f"TSİ: {now_ist.strftime('%Y-%m-%d %H:%M:%S')} | {mkt_badges} | "
-        f"03:00 TSİ Kripto Kapanış/Açılış: {'HAZIR' if crypto_03_ok else 'BEKLENİYOR'}"
+        f"03:00 TSİ Kripto Kapanış/Açılış: {'HAZIR' if crypto_03_ok else 'BEKLENİYOR'} | "
+        f"Google Sheets: {'AKTİF' if sheets_ok else 'YEREL JSON'}"
     )
 
     with st.sidebar:
@@ -1182,16 +1286,29 @@ def run_dashboard() -> None:
                     save_files=True,
                 )
             cached_fetch_chart_ohlc.clear()
+            cached_load_sheets_archive_df.clear()
             st.success(f"Günlük rapor kaydedildi: {out_csv.name if out_csv else '-'} ({len(df_new)} satır)")
             st.rerun()
 
+        sheets_archive_df = cached_load_sheets_archive_df()
         saved_files = list_saved_reports()
+        archive_options = get_available_archive_options(saved_files, sheets_archive_df)
+
+        def _format_archive_option(opt: str) -> str:
+            if opt.startswith(SHEETS_ARCHIVE_PREFIX):
+                day_str = opt.removeprefix(SHEETS_ARCHIVE_PREFIX)
+                return f"{day_str} (Google Sheets Arşiv)"
+            return opt
+
         archive_choice = st.selectbox(
-            "Kayıtlı Günlük CSV Arşivi",
-            options=[f.name for f in saved_files] if saved_files else [],
+            "Kayıtlı Günlük CSV / Sheets Arşivi",
+            options=archive_options,
+            format_func=_format_archive_option,
         )
 
-        is_today_selected = bool(archive_choice) and is_today_report_file(archive_choice, now_ist)
+        is_sheets_archive = bool(archive_choice and archive_choice.startswith(SHEETS_ARCHIVE_PREFIX))
+        is_today_selected = bool(archive_choice) and (not is_sheets_archive) and is_today_report_file(archive_choice, now_ist)
+
         if st.button(
             "Canlı Fiyat & Fitil Kontrolü Yap",
             width="stretch",
@@ -1202,6 +1319,7 @@ def run_dashboard() -> None:
                 with st.spinner("Canlı fiyat ve TP/SL fitilleri kontrol ediliyor..."):
                     update_live_wicks_in_csv(REPORT_DIR / archive_choice, now_ist)
                 cached_fetch_chart_ohlc.clear()
+                cached_load_sheets_archive_df.clear()
                 st.success(f"Fitil ve son fiyat sütunları güncellendi: {archive_choice}")
                 st.rerun()
             except ValueError as err:
@@ -1209,7 +1327,7 @@ def run_dashboard() -> None:
 
         if archive_choice and not is_today_selected:
             st.caption(
-                f"Geçmiş tarihli arşiv seçili ({archive_choice}). "
+                f"Geçmiş tarihli arşiv seçili ({_format_archive_option(archive_choice)}). "
                 f"Fitil güncellemesi yalnızca `{today_csv_name}` dosyasında aktif olur."
             )
 
@@ -1223,11 +1341,21 @@ def run_dashboard() -> None:
         )
 
     if not archive_choice:
-        st.warning("raporlar/ klasöründe henüz screener_*.csv bulunamadı. Soldan 'Günlük Raporu Üret / Güncelle (CSV)' butonuna basın.")
+        st.warning("Yerel raporlar/ klasöründe veya Google Sheets arşivinde henüz kayıt bulunamadı. Soldan 'Günlük Raporu Üret / Güncelle (CSV)' butonuna basın.")
         return
 
-    active_csv_path = REPORT_DIR / archive_choice
-    df_screen = pd.read_csv(active_csv_path)
+    if is_sheets_archive:
+        selected_day = archive_choice.removeprefix(SHEETS_ARCHIVE_PREFIX)
+        day_col = "Rapor Günü" if "Rapor Günü" in sheets_archive_df.columns else "Tarih"
+        df_screen = sheets_archive_df[
+            sheets_archive_df[day_col].astype(str).str.strip() == selected_day
+        ].copy()
+        active_label = f"{selected_day} (Google Sheets: screener_arsiv)"
+    else:
+        active_csv_path = REPORT_DIR / archive_choice
+        df_screen = pd.read_csv(active_csv_path)
+        active_label = active_csv_path.name
+
     if "Piyasa Durumu" in df_screen.columns and "Piyasa" not in df_screen.columns:
         df_screen = df_screen.rename(columns={"Piyasa Durumu": "Piyasa"})
     if "Grup" in df_screen.columns:
@@ -1256,7 +1384,7 @@ def run_dashboard() -> None:
         rr_f = pd.to_numeric(filtered["R/R"], errors="coerce")
         filtered = filtered[rr_f >= min_rr]
 
-    st.subheader(f"Günlük Screener Raporu ({active_csv_path.name})")
+    st.subheader(f"Günlük Screener Raporu ({active_label})")
     st.dataframe(filtered, width="stretch", hide_index=True)
 
     chart_syms = sorted(filtered["Sembol"].dropna().astype(str).unique().tolist()) if "Sembol" in filtered.columns else []
@@ -1354,7 +1482,7 @@ def run_dashboard() -> None:
     trades_df = build_trade_results_df(positions, price_map)
 
     if trades_df.empty:
-        st.info("Henüz kaydedilmiş AL / SAT işlemi bulunmuyor (`raporlar/portfoy_test.json` boş).")
+        st.info("Henüz kaydedilmiş AL / SAT işlemi bulunmuyor.")
     else:
         st.markdown("#### İşlem Bazlı Neticeler (Satır Satır)")
         st.dataframe(trades_df, width="stretch", hide_index=True)
