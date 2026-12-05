@@ -1,37 +1,18 @@
-from __future__ import annotations
-
-from datetime import datetime, time, timedelta
+from datetime import datetime
 import json
-import logging
-import os
 from pathlib import Path
-import tempfile
 import traceback
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-import numpy as np
 import pandas as pd
 import streamlit as st
 import yfinance as yf
-
-from sheets_sync import (
-    read_portfolio_from_sheet,
-    read_screener_archive_from_sheet,
-    sheets_enabled,
-    write_portfolio_to_sheet,
-)
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
-logger = logging.getLogger("portfoy_app")
 
 
 def get_ist_tz():
     try:
         return ZoneInfo("Europe/Istanbul")
     except ZoneInfoNotFoundError:
-        from datetime import timezone
+        from datetime import timedelta, timezone
         return timezone(timedelta(hours=3))
 
 
@@ -40,8 +21,6 @@ BASE_DIR = Path(__file__).resolve().parent
 REPORT_DIR = BASE_DIR / "raporlar"
 REPORT_DIR.mkdir(parents=True, exist_ok=True)
 PORTFOLIO_FILE = REPORT_DIR / "portfoy_test.json"
-CRYPTO_ROLLOVER_TIME = time(3, 0)
-SHEETS_ARCHIVE_PREFIX = "sheets_arsiv:"
 
 GROUPS: dict[str, list[str]] = {
     "Kripto": [
@@ -73,15 +52,6 @@ GROUPS: dict[str, list[str]] = {
         "^GSPC", "^GDAXI", "^FTSE", "^FCHI", "^N225",
         "^HSI", "^KS11", "^BSESN", "^GSPTSE", "XU100.IS",
     ],
-}
-
-# (tz_name, open_time, close_time, always_active)
-SESSION_SCHEDULE: dict[str, tuple[str, time, time | None, bool]] = {
-    "Kripto": ("Europe/Istanbul", CRYPTO_ROLLOVER_TIME, None, True),
-    "ABD": ("America/New_York", time(9, 30), time(16, 0), False),
-    "BIST 30": ("Europe/Istanbul", time(10, 0), time(18, 10), False),
-    "Emtia": ("America/New_York", time(9, 0), time(17, 0), False),
-    "Endeksler": ("Europe/Istanbul", time(10, 0), time(18, 10), False),
 }
 
 INSTRUMENT_LABELS: dict[str, str] = {
@@ -116,11 +86,9 @@ INSTRUMENT_LABELS: dict[str, str] = {
     "ZEC-USD": "Zcash",
     "DOGE-USD": "Dogecoin",
     "XMR-USD": "Monero",
-    "LEO-USD": "UNUS SED LEO",
     "LINK-USD": "Chainlink",
     "ADA-USD": "Cardano",
     "XLM-USD": "Stellar",
-    "DAI-USD": "Dai",
     "BCH-USD": "Bitcoin Cash",
     "NEAR-USD": "NEAR Protocol",
     "LTC-USD": "Litecoin",
@@ -133,106 +101,9 @@ INSTRUMENT_LABELS: dict[str, str] = {
 }
 
 
-def atomic_write_text(target_path: Path, content: str, encoding: str = "utf-8") -> None:
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(target_path.parent), prefix=".tmp_")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding=encoding, newline="") as f:
-            f.write(content)
-        os.replace(tmp_path, target_path)
-    except Exception:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-        raise
-
-
-def safe_float(val, default: float = 0.0) -> float:
-    if val is None:
-        return default
-    if isinstance(val, (int, float, np.number)):
-        num = float(val)
-        return default if (np.isnan(num) or np.isinf(num)) else num
-
-    s = str(val).strip()
-    if not s or s == "-":
-        return default
-
-    s = s.replace(" ", "").replace("\u00a0", "")
-    for unit in ("TRY", "USD", "PUAN", "$", "₺"):
-        s = s.replace(unit, "")
-    s = s.strip()
-
-    if "," in s and "." in s:
-        if s.rfind(",") > s.rfind("."):
-            s = s.replace(".", "").replace(",", ".")
-        else:
-            s = s.replace(",", "")
-    elif "," in s:
-        s = s.replace(",", ".")
-
-    try:
-        num = float(s)
-        return default if (np.isnan(num) or np.isinf(num)) else num
-    except (TypeError, ValueError):
-        return default
-
-
 def normalize_group(grp: str) -> str:
     g = str(grp or "").strip()
     return "ABD" if g == "ABD Hisseleri" else g
-
-
-def is_market_open_for_group(group: str, now_ist: datetime | None = None) -> bool:
-    grp = normalize_group(group)
-    tz_name, open_t, close_t, always_active = SESSION_SCHEDULE.get(
-        grp, ("Europe/Istanbul", time(10, 0), time(18, 10), False)
-    )
-    if always_active:
-        return True
-
-    current_ist = (now_ist or datetime.now(IST_TZ)).astimezone(IST_TZ)
-    now_local = current_ist.astimezone(ZoneInfo(tz_name))
-    if now_local.weekday() >= 5:
-        return False
-
-    open_local = now_local.replace(
-        hour=open_t.hour, minute=open_t.minute, second=0, microsecond=0
-    )
-    if close_t is not None:
-        close_local = now_local.replace(
-            hour=close_t.hour, minute=close_t.minute, second=0, microsecond=0
-        )
-        return open_local <= now_local <= close_local
-
-    return now_local >= open_local
-
-
-def is_symbol_market_open(sym: str, grp: str = "", now_ist: datetime | None = None) -> tuple[bool, str]:
-    g_norm = normalize_group(grp)
-    if not g_norm:
-        s_up = str(sym or "").strip().upper()
-        for g_name, syms in GROUPS.items():
-            if s_up in [x.upper() for x in syms]:
-                g_norm = normalize_group(g_name)
-                break
-    if not g_norm:
-        s_up = str(sym or "").strip().upper()
-        if s_up.endswith("-USD"):
-            g_norm = "Kripto"
-        elif s_up.endswith(".IS"):
-            g_norm = "BIST 30"
-        elif s_up.endswith("=F"):
-            g_norm = "Emtia"
-        elif s_up.startswith("^"):
-            g_norm = "Endeksler"
-        else:
-            g_norm = "ABD"
-
-    return is_market_open_for_group(g_norm, now_ist), g_norm
 
 
 def check_password_if_configured() -> bool:
@@ -259,13 +130,13 @@ def check_password_if_configured() -> bool:
 
 
 def format_instrument_name(sym: str) -> str:
-    s = str(sym or "").strip().upper()
+    s = str(sym or "").strip()
     if s in INSTRUMENT_LABELS:
         return INSTRUMENT_LABELS[s]
     if s.endswith("-USD"):
-        return s[:-4]
+        return s.replace("-USD", "")
     if s.endswith(".IS"):
-        return s[:-3]
+        return s.replace(".IS", "")
     return s
 
 
@@ -279,76 +150,26 @@ def detect_currency(sym: str, grp: str = "") -> str:
     return "USD"
 
 
-def _normalize_portfolio_items(raw_items: list[dict]) -> list[dict]:
-    cleaned: list[dict] = []
-    for raw in raw_items:
-        if not isinstance(raw, dict):
-            continue
-        sym = str(raw.get("Sembol", "")).strip().upper()
-        qty = safe_float(raw.get("Miktar"), 0.0)
-        entry = safe_float(raw.get("Giriş Fiyatı"), 0.0)
-        if not sym or qty <= 0 or entry <= 0:
-            continue
-
-        item = dict(raw)
-        grp = normalize_group(item.get("Grup", ""))
-        item["Sembol"] = sym
-        item["Grup"] = grp
-        item["Para Birimi"] = str(item.get("Para Birimi") or detect_currency(sym, grp)).strip()
-        item["Enstrüman"] = str(item.get("Enstrüman") or format_instrument_name(sym)).strip()
-        item["Yön"] = str(item.get("Yön") or "AL").strip().upper()
-        item["Durum"] = str(item.get("Durum") or "AÇIK").strip().upper()
-        item["Miktar"] = qty
-        item["Giriş Fiyatı"] = round(entry, 6)
-        item["TP"] = round(safe_float(item.get("TP"), 0.0), 6)
-        item["SL"] = round(safe_float(item.get("SL"), 0.0), 6)
-        item["Gerçekleşen K/Z"] = round(safe_float(item.get("Gerçekleşen K/Z"), 0.0), 6)
-
-        exit_px = item.get("Çıkış Fiyatı")
-        item["Çıkış Fiyatı"] = None if exit_px in ("", None) else round(safe_float(exit_px, 0.0), 6)
-        if item.get("Kapanış Tipi") == "":
-            item["Kapanış Tipi"] = None
-        if item.get("Çıkış Zamanı") == "":
-            item["Çıkış Zamanı"] = None
-        cleaned.append(item)
-    return cleaned
-
-
-def _load_local_portfolio() -> list[dict]:
+def load_portfolio() -> list[dict]:
     if not PORTFOLIO_FILE.exists():
         return []
     try:
         data = json.loads(PORTFOLIO_FILE.read_text(encoding="utf-8"))
         if not isinstance(data, list):
             return []
-        return _normalize_portfolio_items(data)
-    except Exception as exc:
-        logger.warning("Yerel portföy JSON okunamadı: %s", exc)
+        for item in data:
+            item["Grup"] = normalize_group(item.get("Grup", ""))
+            if not item.get("Para Birimi"):
+                item["Para Birimi"] = detect_currency(item.get("Sembol", ""), item.get("Grup", ""))
+            if not item.get("Enstrüman"):
+                item["Enstrüman"] = format_instrument_name(item.get("Sembol", ""))
+        return data
+    except Exception:
         return []
 
 
-def load_portfolio() -> list[dict]:
-    if sheets_enabled():
-        try:
-            sheet_records = read_portfolio_from_sheet()
-            return _normalize_portfolio_items(sheet_records)
-        except Exception as exc:
-            logger.warning("Google Sheets portföy okunamadı, yerel JSON kullanılıyor: %s", exc)
-    return _load_local_portfolio()
-
-
 def save_portfolio(positions: list[dict]) -> None:
-    normalized = _normalize_portfolio_items(positions)
-    atomic_write_text(
-        PORTFOLIO_FILE,
-        json.dumps(normalized, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    if sheets_enabled():
-        try:
-            write_portfolio_to_sheet(normalized)
-        except Exception as exc:
-            logger.warning("Google Sheets portföy yazılamadı: %s", exc)
+    PORTFOLIO_FILE.write_text(json.dumps(positions, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def run_fallback_screener_to_csv() -> tuple[bool, str]:
@@ -461,9 +282,7 @@ def run_fallback_screener_to_csv() -> tuple[bool, str]:
                     rows.append({
                         "Grup": grp,
                         "Sembol": sym,
-                        "Para Birimi": detect_currency(sym, grp),
                         "Tarih": df_s.index[-1].strftime("%Y-%m-%d"),
-                        "Piyasa": "AÇIK" if is_market_open_for_group(grp) else "KAPALI",
                         "Açılış": round(open_px, 6),
                         "Son": round(last_close, 6),
                         "Trend": trend,
@@ -479,7 +298,6 @@ def run_fallback_screener_to_csv() -> tuple[bool, str]:
                         "MOR Alt": round(mor_low, 6),
                         "5DPR Üst": round(dpr_high, 6),
                         "5DPR Alt": round(dpr_low, 6),
-                        "Rapor Günü": date_str,
                     })
                 except Exception:
                     continue
@@ -488,7 +306,7 @@ def run_fallback_screener_to_csv() -> tuple[bool, str]:
 
     if rows:
         out_path = REPORT_DIR / f"screener_{date_str}.csv"
-        atomic_write_text(out_path, pd.DataFrame(rows).to_csv(index=False), encoding="utf-8-sig")
+        pd.DataFrame(rows).to_csv(out_path, index=False, encoding="utf-8-sig")
         return True, f"{len(rows)} enstrüman için {out_path.name} oluşturuldu."
 
     err_detail = " | ".join(errors) if errors else "Bilinmeyen veri hatası"
@@ -499,45 +317,16 @@ def get_available_screener_files() -> list[Path]:
     return sorted(REPORT_DIR.glob("screener_*.csv"), reverse=True)
 
 
-@st.cache_data(ttl=300, show_spinner=False)
-def cached_load_sheets_archive_df() -> pd.DataFrame:
-    if not sheets_enabled():
-        return pd.DataFrame()
-    try:
-        rows = read_screener_archive_from_sheet("screener_arsiv")
-        return pd.DataFrame(rows) if rows else pd.DataFrame()
-    except Exception as exc:
-        logger.warning("Google Sheets screener_arsiv okunamadı: %s", exc)
-        return pd.DataFrame()
-
-
-def get_available_archive_options(local_files: list[Path], sheets_df: pd.DataFrame) -> list[str]:
-    options: list[str] = [f.name for f in local_files]
-    if sheets_df is not None and not sheets_df.empty:
-        day_col = "Rapor Günü" if "Rapor Günü" in sheets_df.columns else ("Tarih" if "Tarih" in sheets_df.columns else None)
-        if day_col:
-            days = sorted(
-                {str(d).strip() for d in sheets_df[day_col].dropna().tolist() if str(d).strip()},
-                reverse=True,
-            )
-            local_names = set(options)
-            for d in days:
-                csv_like = f"screener_{d}.csv"
-                if csv_like not in local_names:
-                    options.append(f"{SHEETS_ARCHIVE_PREFIX}{d}")
-    return options
-
-
 def calc_unrealized_pnl(pos: dict, current_price: float | None) -> float | None:
     if current_price is None:
         return None
-    qty = safe_float(pos.get("Miktar"), 0.0)
-    entry = safe_float(pos.get("Giriş Fiyatı"), 0.0)
-    side = str(pos.get("Yön", "AL")).upper()
+    qty = float(pos.get("Miktar", 0.0))
+    entry = float(pos.get("Giriş Fiyatı", 0.0))
+    side = pos.get("Yön", "AL")
     return (current_price - entry) * qty if side == "AL" else (entry - current_price) * qty
 
 
-@st.cache_data(ttl=180, show_spinner=False)
+@st.cache_data(ttl=180)
 def fetch_live_ohlc_for_symbols(symbols_tuple: tuple[str, ...]) -> dict[str, pd.DataFrame]:
     result: dict[str, pd.DataFrame] = {}
     symbols = list(dict.fromkeys(symbols_tuple))
@@ -596,13 +385,13 @@ def evaluate_and_autoclose_positions(
     now_str = datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M")
 
     for pos in positions:
-        if str(pos.get("Durum", "")).upper() != "AÇIK":
+        if pos.get("Durum") != "AÇIK":
             continue
 
         sym = str(pos.get("Sembol", ""))
         side = str(pos.get("Yön", "AL")).upper()
-        tp = safe_float(pos.get("TP"), 0.0)
-        sl = safe_float(pos.get("SL"), 0.0)
+        tp = float(pos.get("TP", 0.0))
+        sl = float(pos.get("SL", 0.0))
         grp = normalize_group(pos.get("Grup", ""))
         pos["Grup"] = grp
         ccy = pos.get("Para Birimi") or detect_currency(sym, grp)
@@ -645,18 +434,17 @@ def evaluate_and_autoclose_positions(
                         break
 
         if hit_reason is None and sym in live_price_map:
-            last_px = safe_float(live_price_map[sym], 0.0)
-            if last_px > 0:
-                if side == "AL":
-                    if sl > 0 and last_px <= sl:
-                        hit_reason, exit_px = "OTO-SL", sl
-                    elif tp > 0 and last_px >= tp:
-                        hit_reason, exit_px = "OTO-TP", tp
-                else:
-                    if sl > 0 and last_px >= sl:
-                        hit_reason, exit_px = "OTO-SL", sl
-                    elif tp > 0 and last_px <= tp:
-                        hit_reason, exit_px = "OTO-TP", tp
+            last_px = float(live_price_map[sym])
+            if side == "AL":
+                if sl > 0 and last_px <= sl:
+                    hit_reason, exit_px = "OTO-SL", sl
+                elif tp > 0 and last_px >= tp:
+                    hit_reason, exit_px = "OTO-TP", tp
+            else:
+                if sl > 0 and last_px >= sl:
+                    hit_reason, exit_px = "OTO-SL", sl
+                elif tp > 0 and last_px <= tp:
+                    hit_reason, exit_px = "OTO-TP", tp
 
         if hit_reason is not None and exit_px is not None:
             realized = calc_unrealized_pnl(pos, exit_px) or 0.0
@@ -693,10 +481,10 @@ def render_currency_portfolio_tab(
         p for p in positions
         if (p.get("Para Birimi") or detect_currency(p.get("Sembol", ""), p.get("Grup", ""))) == ccy
     ]
-    open_pos = [p for p in ccy_pos if str(p.get("Durum", "")).upper() == "AÇIK"]
-    closed_pos = [p for p in ccy_pos if str(p.get("Durum", "")).upper() == "KAPALI"]
+    open_pos = [p for p in ccy_pos if p.get("Durum") == "AÇIK"]
+    closed_pos = [p for p in ccy_pos if p.get("Durum") == "KAPALI"]
 
-    realized_total = sum(safe_float(p.get("Gerçekleşen K/Z"), 0.0) for p in closed_pos)
+    realized_total = sum(float(p.get("Gerçekleşen K/Z", 0.0)) for p in closed_pos)
     unrealized_values = [
         v for p in open_pos
         if (v := calc_unrealized_pnl(p, price_map.get(p.get("Sembol")))) is not None
@@ -728,13 +516,13 @@ def render_currency_portfolio_tab(
                 "Sembol": sym,
                 "Grup": normalize_group(p.get("Grup", "")),
                 "Yön": p["Yön"],
-                "Miktar": safe_float(p.get("Miktar"), 0.0),
-                "Giriş": safe_float(p.get("Giriş Fiyatı"), 0.0),
+                "Miktar": p["Miktar"],
+                "Giriş": p["Giriş Fiyatı"],
                 "Gün İçi Yüksek": round(day_high, 4) if day_high is not None else None,
                 "Gün İçi Düşük": round(day_low, 4) if day_low is not None else None,
-                "Son Fiyat": round(cur_p, 4) if cur_p is not None else None,
-                "TP": safe_float(p.get("TP"), 0.0),
-                "SL": safe_float(p.get("SL"), 0.0),
+                "Son Fiyat": cur_p,
+                "TP": p["TP"],
+                "SL": p["SL"],
                 f"Tahmini K/Z ({ccy})": round(u_pnl, 4) if u_pnl is not None else None,
                 "Not": p.get("Not", ""),
             })
@@ -746,11 +534,11 @@ def render_currency_portfolio_tab(
             key=f"close_sel_{ccy}",
         )
         target_pos = next(p for p in open_pos if p["ID"] == close_id)
-        suggested_exit = safe_float(price_map.get(target_pos["Sembol"]), safe_float(target_pos["Giriş Fiyatı"], 1.0))
+        suggested_exit = float(price_map.get(target_pos["Sembol"], target_pos["Giriş Fiyatı"]))
         exit_price = st.number_input(
             f"{ccy} Manuel Çıkış Fiyatı",
             min_value=0.000001,
-            value=max(suggested_exit, 0.000001),
+            value=suggested_exit,
             format="%.6f",
             key=f"exit_price_{ccy}",
         )
@@ -761,7 +549,7 @@ def render_currency_portfolio_tab(
                     p["Durum"] = "KAPALI"
                     p["Kapanış Tipi"] = "MANUEL"
                     p["Çıkış Zamanı"] = datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M")
-                    p["Çıkış Fiyatı"] = round(float(exit_price), 6)
+                    p["Çıkış Fiyatı"] = float(exit_price)
                     p["Gerçekleşen K/Z"] = round(realized, 6)
                     break
             save_portfolio(positions)
@@ -777,20 +565,13 @@ def render_currency_portfolio_tab(
 
 def prepare_screener_df(df_raw: pd.DataFrame) -> pd.DataFrame:
     df = df_raw.copy()
-    if "Piyasa Durumu" in df.columns and "Piyasa" not in df.columns:
-        df = df.rename(columns={"Piyasa Durumu": "Piyasa"})
     if "Grup" in df.columns:
         df["Grup"] = df["Grup"].map(normalize_group)
-    if "Sembol" in df.columns:
-        df["Sembol"] = df["Sembol"].astype(str).str.strip().str.upper()
     if "Sembol" in df.columns and "Para Birimi" not in df.columns:
         grp_list = df["Grup"].tolist() if "Grup" in df.columns else [""] * len(df)
         df["Para Birimi"] = [detect_currency(s, g) for s, g in zip(df["Sembol"], grp_list)]
     if "Sembol" in df.columns and "Enstrüman" not in df.columns:
         df["Enstrüman"] = df["Sembol"].map(format_instrument_name)
-    for num_col in ("Açılış", "Son", "Giriş", "TP", "SL", "R/R", "Pivot", "MOR Üst", "MOR Alt", "5DPR Üst", "5DPR Alt"):
-        if num_col in df.columns:
-            df[num_col] = df[num_col].map(lambda v: safe_float(v, default=np.nan))
     return df
 
 
@@ -800,79 +581,40 @@ def _run_app() -> None:
     if not check_password_if_configured():
         return
 
-    now_ist = datetime.now(IST_TZ)
-    sheets_ok = sheets_enabled()
-
     auto_close_enabled = st.sidebar.toggle("Otomatik TP/SL Fitil Kapatma", value=True)
     if st.sidebar.button("TP/SL Fitil Kontrolünü Şimdi Yenile", width="stretch"):
         fetch_live_ohlc_for_symbols.clear()
-        cached_load_sheets_archive_df.clear()
         st.rerun()
 
-    st.title("Pozisyon Açılabilir Sinyaller & Portföy Paneli")
-    mkt_badges = " | ".join(
-        f"{g}: {'AÇIK' if is_market_open_for_group(g, now_ist) else 'KAPALI'}"
-        for g in GROUPS
-    )
-    st.caption(
-        f"Saat: {now_ist.strftime('%Y-%m-%d %H:%M TSİ')} | {mkt_badges} | "
-        f"Google Sheets: {'AKTİF' if sheets_ok else 'YEREL JSON'}"
-    )
+    st.title("Pozisyon Açılabilir Sinyaller & Yerel Portföy Paneli")
+    now_str = datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M TSİ")
+    st.caption(f"Kayıt dosyası: {PORTFOLIO_FILE} | Saat: {now_str}")
 
-    sheets_archive_df = cached_load_sheets_archive_df()
-    local_files = get_available_screener_files()
-    archive_options = get_available_archive_options(local_files, sheets_archive_df)
-
-    if not archive_options:
-        st.warning("Yerel raporlar/ klasöründe veya Google Sheets arşivinde henüz screener kaydı bulunamadı.")
+    files = get_available_screener_files()
+    if not files:
+        st.warning("raporlar/ klasöründe henüz screener_*.csv bulunamadı.")
         if st.button("Günlük Tarama Raporunu Şimdi Üret", width="stretch"):
             with st.spinner("Piyasa verileri çekiliyor ve rapor oluşturuluyor..."):
                 ok, info_msg = run_fallback_screener_to_csv()
             if ok:
-                cached_load_sheets_archive_df.clear()
                 st.success(info_msg)
                 st.rerun()
             else:
                 st.error(info_msg)
         return
 
-    def _format_archive_option(opt: str) -> str:
-        if opt.startswith(SHEETS_ARCHIVE_PREFIX):
-            day_str = opt.removeprefix(SHEETS_ARCHIVE_PREFIX)
-            return f"{day_str} (Google Sheets Arşiv)"
-        return opt
-
-    selected_file = st.sidebar.selectbox(
-        "Kaynak Screener Raporu",
-        options=archive_options,
-        format_func=_format_archive_option,
-    )
-
-    if selected_file.startswith(SHEETS_ARCHIVE_PREFIX):
-        selected_day = selected_file.removeprefix(SHEETS_ARCHIVE_PREFIX)
-        day_col = "Rapor Günü" if "Rapor Günü" in sheets_archive_df.columns else "Tarih"
-        raw_df = sheets_archive_df[
-            sheets_archive_df[day_col].astype(str).str.strip() == selected_day
-        ].copy()
-        source_report_label = f"screener_{selected_day}.csv (Sheets)"
-    else:
-        raw_df = pd.read_csv(REPORT_DIR / selected_file)
-        source_report_label = selected_file
-
-    df_screen = prepare_screener_df(raw_df)
+    selected_file = st.sidebar.selectbox("Kaynak Screener Raporu", options=[f.name for f in files])
+    df_screen = prepare_screener_df(pd.read_csv(REPORT_DIR / selected_file))
 
     csv_price_map: dict[str, float] = {}
     if not df_screen.empty and "Sembol" in df_screen.columns and "Son" in df_screen.columns:
-        for s_val, p_val in zip(df_screen["Sembol"], df_screen["Son"]):
-            num_p = safe_float(p_val, default=np.nan)
-            if not np.isnan(num_p) and num_p > 0:
-                csv_price_map[str(s_val)] = num_p
+        csv_price_map = dict(zip(df_screen["Sembol"], pd.to_numeric(df_screen["Son"], errors="coerce")))
 
     positions = load_portfolio()
-    open_syms = tuple(sorted({p["Sembol"] for p in positions if str(p.get("Durum", "")).upper() == "AÇIK" and p.get("Sembol")}))
+    open_syms = tuple(sorted({p["Sembol"] for p in positions if p.get("Durum") == "AÇIK" and p.get("Sembol")}))
     ohlc_map = fetch_live_ohlc_for_symbols(open_syms) if open_syms else {}
 
-    if auto_close_enabled and any(str(p.get("Durum", "")).upper() == "AÇIK" for p in positions):
+    if auto_close_enabled and any(p.get("Durum") == "AÇIK" for p in positions):
         positions, closed_events, price_map = evaluate_and_autoclose_positions(
             positions=positions,
             ohlc_map=ohlc_map,
@@ -950,41 +692,24 @@ def _run_app() -> None:
         )
         row = active_candidates[active_candidates["Sembol"] == chosen_sym].iloc[0]
 
-        signal_side = str(row.get("Hareket", "")).strip().upper()
-        has_valid_signal = signal_side in ("AL", "SAT")
-        side_label = "Long (AL)" if signal_side == "AL" else ("Short (SAT)" if signal_side == "SAT" else "Sinyal Yok")
-
-        hint_grp = normalize_group(row.get("Grup", ""))
-        mkt_open, resolved_grp = is_symbol_market_open(chosen_sym, hint_grp, now_ist)
-
-        default_entry = max(safe_float(row.get("Giriş"), safe_float(row.get("Açılış"), 1.0)), 0.000001)
-        default_tp = max(safe_float(row.get("TP"), 0.0), 0.0)
-        default_sl = max(safe_float(row.get("SL"), 0.0), 0.0)
-        pos_ccy = row.get("Para Birimi") or detect_currency(chosen_sym, resolved_grp)
+        default_side = row["Hareket"] if row.get("Hareket") in ("AL", "SAT") else "AL"
+        default_entry = float(row.get("Giriş", row.get("Açılış", 0.0)))
+        default_tp = float(row.get("TP", 0.0))
+        default_sl = float(row.get("SL", 0.0))
+        pos_ccy = row.get("Para Birimi") or detect_currency(chosen_sym, row.get("Grup", ""))
         pos_label = row.get("Enstrüman") or format_instrument_name(chosen_sym)
-
-        st.caption(
-            f"Grup: **{resolved_grp}** | Piyasa: **{'AÇIK' if mkt_open else 'KAPALI'}** | "
-            f"Tarama Yönü: **{side_label}** | Para Birimi: **{pos_ccy}**"
-        )
-        if not mkt_open:
-            st.warning(f"{resolved_grp} piyasası şu an KAPALI olduğu için {chosen_sym} için pozisyon açılamaz.")
-        elif not has_valid_signal:
-            st.info(f"{chosen_sym} için aktif AL/SAT yönü bulunmuyor.")
-
-        can_open = bool(mkt_open and has_valid_signal)
 
         with st.form("open_position_form"):
             f1, f2, f3, f4, f5 = st.columns(5)
-            f1.text_input("Tarama Yönü (Kilitli)", value=side_label, disabled=True)
+            side = f1.selectbox("Yön", options=["AL", "SAT"], index=0 if default_side == "AL" else 1)
             qty = f2.number_input("Miktar (Adet / Lot)", min_value=0.0001, value=1.0, step=0.1, format="%.4f")
             entry_price = f3.number_input(f"Giriş Fiyatı ({pos_ccy})", min_value=0.000001, value=default_entry, format="%.6f")
             tp_price = f4.number_input(f"Hedef / TP ({pos_ccy})", min_value=0.0, value=default_tp, format="%.6f")
             sl_price = f5.number_input(f"Zarar Durdur / SL ({pos_ccy})", min_value=0.0, value=default_sl, format="%.6f")
 
             est_notional = qty * entry_price
-            est_risk = abs(entry_price - sl_price) * qty if signal_side == "AL" else abs(sl_price - entry_price) * qty
-            est_reward = abs(tp_price - entry_price) * qty if signal_side == "AL" else abs(entry_price - tp_price) * qty
+            est_risk = abs(entry_price - sl_price) * qty if side == "AL" else abs(sl_price - entry_price) * qty
+            est_reward = abs(tp_price - entry_price) * qty if side == "AL" else abs(entry_price - tp_price) * qty
             st.caption(
                 f"Tahmini Pozisyon Büyüklüğü: **{est_notional:.2f} {pos_ccy}** | "
                 f"Tahmini Risk: **{est_risk:.2f} {pos_ccy}** | "
@@ -992,42 +717,33 @@ def _run_app() -> None:
             )
 
             not_txt = st.text_input("Not (opsiyonel)", placeholder="Örn: Sabah açılış kilitli aday")
-            submitted = st.form_submit_button(
-                f"{side_label} Pozisyon Ekle" if can_open else "Pozisyon Açılamaz",
-                disabled=not can_open,
-                width="stretch",
-            )
+            submitted = st.form_submit_button("Portföye Pozisyon Ekle", width="stretch")
 
-            if submitted and can_open:
-                current_now = datetime.now(IST_TZ)
-                still_open, _ = is_symbol_market_open(chosen_sym, resolved_grp, current_now)
-                if not still_open:
-                    st.error(f"{resolved_grp} piyasası kapandığı için işlem açılamadı.")
-                else:
-                    positions = load_portfolio()
-                    new_pos = {
-                        "ID": f"POS-{current_now.strftime('%Y%m%d-%H%M%S')}-{chosen_sym}",
-                        "Açılış Zamanı": current_now.strftime("%Y-%m-%d %H:%M"),
-                        "Kaynak Rapor": source_report_label,
-                        "Grup": resolved_grp,
-                        "Enstrüman": pos_label,
-                        "Para Birimi": pos_ccy,
-                        "Sembol": chosen_sym,
-                        "Yön": signal_side,
-                        "Miktar": float(qty),
-                        "Giriş Fiyatı": round(float(entry_price), 6),
-                        "TP": round(float(tp_price), 6),
-                        "SL": round(float(sl_price), 6),
-                        "Durum": "AÇIK",
-                        "Kapanış Tipi": None,
-                        "Çıkış Fiyatı": None,
-                        "Gerçekleşen K/Z": 0.0,
-                        "Not": not_txt.strip() or "portfoy_app üzerinden açıldı",
-                    }
-                    positions.append(new_pos)
-                    save_portfolio(positions)
-                    st.success(f"{pos_label} ({chosen_sym}, {side_label}, {pos_ccy}) portföye eklendi.")
-                    st.rerun()
+            if submitted:
+                positions = load_portfolio()
+                new_pos = {
+                    "ID": f"POS-{datetime.now(IST_TZ).strftime('%Y%m%d-%H%M%S')}-{chosen_sym}",
+                    "Açılış Zamanı": datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M"),
+                    "Kaynak Rapor": selected_file,
+                    "Grup": normalize_group(row.get("Grup", "")),
+                    "Enstrüman": pos_label,
+                    "Para Birimi": pos_ccy,
+                    "Sembol": chosen_sym,
+                    "Yön": side,
+                    "Miktar": float(qty),
+                    "Giriş Fiyatı": float(entry_price),
+                    "TP": float(tp_price),
+                    "SL": float(sl_price),
+                    "Durum": "AÇIK",
+                    "Kapanış Tipi": None,
+                    "Çıkış Fiyatı": None,
+                    "Gerçekleşen K/Z": 0.0,
+                    "Not": not_txt.strip(),
+                }
+                positions.append(new_pos)
+                save_portfolio(positions)
+                st.success(f"{pos_label} ({chosen_sym}, {side}, {pos_ccy}) portföye eklendi.")
+                st.rerun()
 
     st.subheader("3. Para Birimine Göre Portföyler")
 
