@@ -50,11 +50,9 @@ SHEETS_ARCHIVE_PREFIX = "sheets_arsiv:"
 
 GROUPS: dict[str, list[str]] = {
     "Kripto": [
-        "BTC-USD", "ETH-USD", "USDT-USD", "BNB-USD", "USDC-USD",
-        "XRP-USD", "SOL-USD", "TRX-USD", "ZEC-USD", "DOGE-USD",
-        "XMR-USD", "LEO-USD", "LINK-USD", "ADA-USD", "XLM-USD",
-        "DAI-USD", "BCH-USD", "NEAR-USD", "LTC-USD", "AVAX-USD",
-        "TON-USD", "PAXG-USD", "HBAR-USD", "SHIB-USD", "CRO-USD",
+        "BTC-USD", "ETH-USD", "BNB-USD",
+        "BCH-USD", "NEAR-USD", "LTC-USD", "AVAX-USD",
+        "TON-USD", "ZRX-USD", "PAXG-USD", "HBAR-USD", "SHIB-USD", "CRO-USD",
     ],
     "ABD": [
         "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA",
