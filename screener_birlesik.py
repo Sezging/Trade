@@ -108,7 +108,7 @@ def atomic_write_text(target_path: Path, content: str, encoding: str = "utf-8") 
 
 
 def safe_float(val, default: float = 0.0) -> float:
-    if val is None:
+    if val is None or isinstance(val, (bool, np.bool_)):
         return default
     if isinstance(val, (int, float, np.number)):
         num = float(val)
@@ -141,6 +141,24 @@ def safe_float(val, default: float = 0.0) -> float:
 def normalize_group(grp: str) -> str:
     g = str(grp or "").strip()
     return "ABD" if g == "ABD Hisseleri" else g
+
+
+def normalize_side(side: object) -> str:
+    s = str(side or "").strip().upper()
+    if s in ("AL", "LONG", "BUY"):
+        return "AL"
+    if s in ("SAT", "SHORT", "SELL"):
+        return "SAT"
+    return "AL"
+
+
+def normalize_status(status: object) -> str:
+    st_val = str(status or "").strip().upper()
+    if st_val in ("AÇIK", "ACIK", "OPEN"):
+        return "AÇIK"
+    if st_val in ("KAPALI", "CLOSED", "CLOSE"):
+        return "KAPALI"
+    return "AÇIK"
 
 
 def detect_currency(sym: str, grp: str = "") -> str:
@@ -230,7 +248,12 @@ def is_symbol_market_open(sym: str, grp: str = "", now_ist: datetime | None = No
 
 
 def lock_file_for_date(date_str: str) -> Path:
-    safe_date = "".join(c for c in date_str if c.isalnum() or c == "-")
+    cleaned = str(date_str or "").strip()
+    if not cleaned:
+        raise ValueError("Kilit dosyası için tarih boş olamaz.")
+    safe_date = "".join(c for c in cleaned if c.isalnum() or c == "-")
+    if not safe_date:
+        raise ValueError(f"Geçersiz tarih değeri: {date_str!r}")
     return REPORT_DIR / f"karar_kilidi_{safe_date}.json"
 
 
@@ -762,12 +785,13 @@ def _filter_valid_portfolio_items(raw_items: list[dict]) -> list[dict]:
     for item in raw_items:
         if not isinstance(item, dict):
             continue
+        sym = str(item.get("Sembol", "")).strip().upper()
         qty = safe_float(item.get("Miktar"), 0.0)
         entry = safe_float(item.get("Giriş Fiyatı"), 0.0)
-        if qty <= 0 or entry <= 0:
+        if not sym or qty <= 0 or entry <= 0:
             continue
         cleaned = dict(item)
-        cleaned["Sembol"] = str(cleaned.get("Sembol", "")).strip().upper()
+        cleaned["Sembol"] = sym
         cleaned["Grup"] = normalize_group(str(cleaned.get("Grup", "")))
         cleaned["Para Birimi"] = str(
             cleaned.get("Para Birimi") or detect_currency(cleaned["Sembol"], cleaned["Grup"])
@@ -775,8 +799,8 @@ def _filter_valid_portfolio_items(raw_items: list[dict]) -> list[dict]:
         cleaned["Enstrüman"] = str(
             cleaned.get("Enstrüman") or format_instrument_name(cleaned["Sembol"])
         ).strip()
-        cleaned["Yön"] = str(cleaned.get("Yön") or "AL").strip().upper()
-        cleaned["Durum"] = str(cleaned.get("Durum") or "AÇIK").strip().upper()
+        cleaned["Yön"] = normalize_side(cleaned.get("Yön"))
+        cleaned["Durum"] = normalize_status(cleaned.get("Durum"))
         cleaned["Miktar"] = qty
         cleaned["Giriş Fiyatı"] = round(entry, 6)
         cleaned["TP"] = round(safe_float(cleaned.get("TP"), 0.0), 6)
@@ -834,7 +858,7 @@ def calc_position_pnl(pos: dict, exit_or_current_price: float | None) -> float |
         return None
     qty = safe_float(pos.get("Miktar"), 0.0)
     entry = safe_float(pos.get("Giriş Fiyatı"), 0.0)
-    side = str(pos.get("Yön", "AL")).upper()
+    side = normalize_side(pos.get("Yön"))
     return (
         (exit_or_current_price - entry) * qty
         if side == "AL"
@@ -859,11 +883,11 @@ def evaluate_and_autoclose_positions(
     now_str = current_ist.strftime("%Y-%m-%d %H:%M")
 
     for pos in positions:
-        if str(pos.get("Durum", "")).upper() != "AÇIK":
+        if normalize_status(pos.get("Durum")) != "AÇIK":
             continue
 
         sym = str(pos.get("Sembol", "")).strip().upper()
-        side = str(pos.get("Yön", "AL")).upper()
+        side = normalize_side(pos.get("Yön"))
         tp = safe_float(pos.get("TP"), 0.0)
         sl = safe_float(pos.get("SL"), 0.0)
         grp = normalize_group(str(pos.get("Grup", "")))
@@ -1016,10 +1040,10 @@ def close_open_position_by_id(
 
     positions = load_portfolio_records()
     for pos in positions:
-        if str(pos.get("ID", "")) == pos_id and str(pos.get("Durum", "")).upper() == "AÇIK":
+        if str(pos.get("ID", "")) == pos_id and normalize_status(pos.get("Durum")) == "AÇIK":
             qty = safe_float(pos.get("Miktar"), 0.0)
             entry = safe_float(pos.get("Giriş Fiyatı"), 0.0)
-            side = str(pos.get("Yön", "AL")).upper()
+            side = normalize_side(pos.get("Yön"))
             ccy = str(pos.get("Para Birimi") or detect_currency(str(pos.get("Sembol", "")), str(pos.get("Grup", ""))))
             realized = (exit_px - entry) * qty if side == "AL" else (entry - exit_px) * qty
             pos["Durum"] = "KAPALI"
@@ -1041,12 +1065,12 @@ def build_trade_results_df(
     for p in positions:
         sym = str(p.get("Sembol", "-"))
         grp = normalize_group(str(p.get("Grup", "")))
-        side = str(p.get("Yön", "AL")).upper()
+        side = normalize_side(p.get("Yön"))
         qty = safe_float(p.get("Miktar"), 0.0)
         entry = safe_float(p.get("Giriş Fiyatı"), 0.0)
         tp = safe_float(p.get("TP"), 0.0)
         sl = safe_float(p.get("SL"), 0.0)
-        status = str(p.get("Durum", "AÇIK")).upper()
+        status = normalize_status(p.get("Durum"))
         ccy = str(p.get("Para Birimi") or detect_currency(sym, grp))
 
         risk_per_unit = (
@@ -1387,7 +1411,7 @@ def render_position_management_section(
                 st.error(msg)
 
     positions = load_portfolio_records()
-    open_positions = [p for p in positions if str(p.get("Durum", "")).upper() == "AÇIK"]
+    open_positions = [p for p in positions if normalize_status(p.get("Durum")) == "AÇIK"]
     if open_positions:
         st.markdown("#### Açık Pozisyonu Manuel Kapat")
         open_labels = {
@@ -1565,12 +1589,12 @@ def run_dashboard() -> None:
         sorted({
             str(p.get("Sembol", "")).strip().upper()
             for p in positions
-            if str(p.get("Durum", "")).upper() == "AÇIK" and p.get("Sembol")
+            if normalize_status(p.get("Durum")) == "AÇIK" and p.get("Sembol")
         })
     )
     open_ohlc_map = fetch_live_ohlc_for_symbols(open_syms) if open_syms else {}
 
-    if auto_close_enabled and any(str(p.get("Durum", "")).upper() == "AÇIK" for p in positions):
+    if auto_close_enabled and any(normalize_status(p.get("Durum")) == "AÇIK" for p in positions):
         positions, closed_events, price_map = evaluate_and_autoclose_positions(
             positions=positions,
             ohlc_map=open_ohlc_map,
