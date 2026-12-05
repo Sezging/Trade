@@ -1,0 +1,52 @@
+name: Daily Screener Report
+
+on:
+  schedule:
+    # 00:05 UTC = 03:05 TSİ (Kripto 03:00 TSİ kapanış/açılış penceresinden hemen sonra)
+    - cron: "5 0 * * *"
+    # 07:05 UTC = 10:05 TSİ (BIST / Avrupa seansı açılış sonrası)
+    - cron: "5 7 * * *"
+    # 14:35 UTC = 17:35 TSİ (ABD seansı aktifken)
+    - cron: "35 14 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run-screener:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run screener and update live wicks
+        env:
+          TZ: Europe/Istanbul
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GCP_SERVICE_ACCOUNT_JSON: ${{ secrets.GCP_SERVICE_ACCOUNT_JSON }}
+        run: |
+          python screener_birlesik.py --run-once
+          python screener_birlesik.py --live-wicks
+
+      - name: Commit and push report if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add raporlar/
+          if git diff --staged --quiet; then
+            echo "Commit edilecek yeni veya degisen rapor yok."
+          else
+            git commit -m "chore: update daily screener report ($(TZ=Europe/Istanbul date +%F))"
+            git push
+          fi
